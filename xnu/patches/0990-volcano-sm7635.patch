@@ -495,7 +495,7 @@ index 94c7552..1a5a91a 100644
  		return 0;
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
-index 0000000..0c1b4a3
+index 0000000..2a99ae2
 --- /dev/null
 +++ b/bsd/dev/sweet_glyph.c
 @@ -0,0 +1,208 @@
@@ -680,7 +680,7 @@ index 0000000..0c1b4a3
 +sysctl_sweet_gpu SYSCTL_HANDLER_ARGS
 +{
 +#pragma unused(arg1, arg2, oidp)
-+	char s[512] = "no rg";
++	char s[1024] = "no rg";
 +	if (volcano_rg_snapshot != NULL) {
 +		volcano_rg_snapshot(s, sizeof(s));
 +	}
@@ -4852,7 +4852,7 @@ index 7a32a23..1d10d4b 100644
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
-index a4e5569..1455d62 100644
+index a4e5569..2561ac0 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
 @@ -65,6 +65,11 @@ void redwood_gpu_unmap(uint64_t address, uint64_t size);
@@ -4867,7 +4867,7 @@ index a4e5569..1455d62 100644
  bool redwood_gpu_done(uint32_t fence);
  uint32_t redwood_gpu_last(void);
  void redwood_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
-@@ -1081,6 +1086,43 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1081,6 +1086,52 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		addresses[count] = b->address + cmds[i].submit_offset;
  		words[count++] = cmds[i].size / 4;
  	}
@@ -4898,9 +4898,18 @@ index a4e5569..1455d62 100644
 +			for (uint32_t k = 0; w != NULL && k < n; k++) {
 +				uint32_t v = w[k];
 +				sweet_gpu_ib[sweet_gpu_ib_n++] = v;
-+				if ((v >> 28) == 7 && ((v >> 16) & 0x7f) == 0x3f && k + 3 < todo_w[t] && todo < 24) {
++				uint32_t op = (v >> 16) & 0x7f, cnt = v & 0x3fff;
++				if ((v >> 28) == 7 && (op == 0x3f || op == 0x55) && k + 3 < todo_w[t] && todo < 24 && (w[k + 1] | w[k + 2]) != 0) {
 +					todo_a[todo] = w[k + 1] | ((uint64_t) w[k + 2] << 32);
 +					todo_w[todo++] = w[k + 3] & 0xfffff;
++				}
++				if ((v >> 28) == 7 && op == 0x43 && k + cnt < todo_w[t]) {
++					for (uint32_t g = 0; g + 3 <= cnt && todo < 24; g += 3) {
++						if ((w[k + 1 + g] & 0xffff) != 0 && (w[k + 2 + g] | w[k + 3 + g]) != 0) {
++							todo_a[todo] = w[k + 2 + g] | ((uint64_t) w[k + 3 + g] << 32);
++							todo_w[todo++] = w[k + 1 + g] & 0xffff;
++						}
++					}
 +				}
 +			}
 +		}
@@ -14506,10 +14515,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..abde634
+index 0000000..0e01905
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2568 @@
+@@ -0,0 +1,2580 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -16858,14 +16867,26 @@ index 0000000..abde634
 +	sweet_dcache_flush((vm_offset_t)memb.va + 0x200, 64);
 +	aperture(PIPE_BR);
 +	uint32_t sqe = g_rd(R_CP_SQE_STATUS_PIPE), hwf = g_rd(R_CP_HW_FAULT_PIPE), ints = g_rd(R_CP_INT_STATUS_PIPE);
-+	uint32_t ib1l = g_rd(0x928), ib1h = g_rd(0x929), ib1r = g_rd(0x92a);
++	/* A8XX CP_IB1_BASE 0x900, REM 0x902, IB2 0x904/0x906, PROTECT_STATUS_PIPE 0x84f, SQE_STAT 0x8f0/0x8f1 */
++	uint32_t ib1l = g_rd(0x900), ib1h = g_rd(0x901), ib1r = g_rd(0x902);
++	uint32_t ib2l = g_rd(0x904), ib2h = g_rd(0x905), ib2r = g_rd(0x906), prot = g_rd(0x84f);
++	uint32_t pc[4];
++	for (int k = 0; k < 4; k++) {
++		g_wr(0x8f0, (uint32_t)k);
++		pc[k] = g_rd(0x8f1);
++	}
++	aperture(PIPE_DDE_BV);
++	uint32_t bvsqe = g_rd(R_CP_SQE_STATUS_PIPE), bvhwf = g_rd(R_CP_HW_FAULT_PIPE), bvib = g_rd(0x900), bvr = g_rd(0x902);
 +	aperture(0);
++	uint32_t rbbm1 = g_rd(0x13), rptrbv = g_rd(0x80a);
 +	IOLockUnlock(rg_lock);
 +	volatile uint8_t *cb = gpu_cb();
-+	return snprintf(s, n, "fence %u done %u subs %u rptr %u wptr %u rbbm %08x sqe %08x hwf %08x int %08x ib1 %08x%08x rem %u "
++	return snprintf(s, n, "fence %u done %u subs %u rptr %u bv %u wptr %u rbbm %08x %08x sqe %08x hwf %08x int %08x prot %08x "
++	    "ib1 %08x%08x rem %u ib2 %08x%08x rem %u pc %08x %08x %08x %08x bv sqe %08x hwf %08x ib1 %08x rem %u "
 +	    "last n %u ib %llx w %u FSR %08x FAR %08x%08x FSYNR0 %08x",
-+	    rg_seqno, ((volatile uint32_t *)memb.va)[0x80], rg_subs, g_rd(R_CP_RB_RPTR), rb_wptr & (RG_RBN - 1), g_rd(R_RBBM_STATUS),
-+	    sqe, hwf, ints, ib1h, ib1l, ib1r, rg_last_n, (unsigned long long)rg_last_ib, rg_last_w, rd(cb, 0x58), rd(cb, 0x64),
++	    rg_seqno, ((volatile uint32_t *)memb.va)[0x80], rg_subs, g_rd(R_CP_RB_RPTR), rptrbv, rb_wptr & (RG_RBN - 1),
++	    g_rd(R_RBBM_STATUS), rbbm1, sqe, hwf, ints, prot, ib1h, ib1l, ib1r, ib2h, ib2l, ib2r, pc[0], pc[1], pc[2], pc[3],
++	    bvsqe, bvhwf, bvib, bvr, rg_last_n, (unsigned long long)rg_last_ib, rg_last_w, rd(cb, 0x58), rd(cb, 0x64),
 +	    rd(cb, 0x60), rd(cb, 0x68));
 +}
 +
