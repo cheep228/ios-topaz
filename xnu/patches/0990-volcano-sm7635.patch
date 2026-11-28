@@ -495,10 +495,10 @@ index 94c7552..1a5a91a 100644
  		return 0;
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
-index 0000000..2a99ae2
+index 0000000..7fe0dfc
 --- /dev/null
 +++ b/bsd/dev/sweet_glyph.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,235 @@
 +/*
 + * sweet_glyph.c: Nothing Phone 3a (volcano) Glyph LEDs.
 + * AW20036 36-channel LED matrix driver on QUP1 SE0 (Linux i2c-7) at 0x3a.
@@ -707,6 +707,33 @@ index 0000000..2a99ae2
 +
 +SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_ib, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    0, 0, sysctl_sweet_gpu_ib, "S", "first GPU submission");
++
++/* kern.sweet_gpu_peek: write a 64-bit GPU address, read 8 dwords as the GPU sees them */
++extern int volcano_rg_peek(uint64_t va, uint32_t *out) __attribute__((weak));
++static uint64_t sweet_gpu_peek_va;
++static int
++sysctl_sweet_gpu_peek SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t out[9] = { 0 };
++	uint64_t va = sweet_gpu_peek_va;
++	int error;
++
++	if (req->newptr != USER_ADDR_NULL) {
++		error = SYSCTL_IN(req, &va, sizeof(va));
++		if (error) {
++			return error;
++		}
++		sweet_gpu_peek_va = va;
++	}
++	if (volcano_rg_peek == NULL) {
++		return ENOTSUP;
++	}
++	out[8] = (uint32_t)volcano_rg_peek(va, out);
++	return SYSCTL_OUT(req, out, sizeof(out));
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_peek, "S", "GPU memory peek");
 diff --git a/bsd/dev/sweet_i2c13.c b/bsd/dev/sweet_i2c13.c
 new file mode 100644
 index 0000000..a418268
@@ -14524,10 +14551,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..d46e1ce
+index 0000000..4927e79
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2580 @@
+@@ -0,0 +1,2639 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -16897,6 +16924,65 @@ index 0000000..d46e1ce
 +	    g_rd(R_RBBM_STATUS), rbbm1, sqe, hwf, ints, prot, ib1h, ib1l, ib1r, ib2h, ib2l, ib2r, pc[0], pc[1], pc[2], pc[3],
 +	    bvsqe, bvhwf, bvib, bvr, rg_last_n, (unsigned long long)rg_last_ib, rg_last_w, rd(cb, 0x58), rd(cb, 0x64),
 +	    rd(cb, 0x60), rd(cb, 0x68));
++}
++
++/* kern.sweet_gpu_peek: what the GPU itself reads at a GPU address (8 dwords via CP_MEM_TO_MEM into memb + 0x300) */
++extern "C" int
++volcano_rg_peek(uint64_t va, uint32_t *out)
++{
++	if (!rg_ready || memb.va == NULL) {
++		return -1;
++	}
++	IOLockLock(rg_lock);
++	for (int spin = 0; rg_ring_free() < 80 && spin < 20000; spin++) {
++		IODelay(100);
++	}
++	if (rg_ring_free() < 80) {
++		IOLockUnlock(rg_lock);
++		return -2;
++	}
++	volatile uint32_t *m = (volatile uint32_t *)memb.va;
++	for (int k = 0; k < 8; k++) {
++		m[0xc0 + k] = 0xdead0000 | k;
++	}
++	sweet_dcache_flush((vm_offset_t)memb.va + 0x300, 32);
++	rg_emit(pkt7(0x46, 1)); rg_emit(0x21);          /* CCU_CLEAN_COLOR */
++	rg_emit(pkt7(0x46, 1)); rg_emit(0x31);          /* CACHE_CLEAN */
++	rg_emit(pkt7(0x26, 0));                         /* CP_WAIT_FOR_IDLE */
++	for (int k = 0; k < 8; k++) {
++		uint64_t d = memb.iova + 0x300 + 4 * k, s = va + 4 * k;
++		rg_emit(pkt7(0x73, 5));                 /* CP_MEM_TO_MEM, WAIT_FOR_MEM_WRITES */
++		rg_emit(1u << 30);
++		rg_emit((uint32_t)d); rg_emit((uint32_t)(d >> 32));
++		rg_emit((uint32_t)s); rg_emit((uint32_t)(s >> 32));
++	}
++	if (++rg_seqno == 0) {
++		rg_seqno = 1;
++	}
++	uint32_t fence = rg_seqno;
++	rg_emit(pkt7(0x26, 0));
++	rg_emit(pkt7(61, 3));
++	rg_emit((uint32_t)(memb.iova + 0x200));
++	rg_emit((uint32_t)((memb.iova + 0x200) >> 32));
++	rg_emit(fence);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	sweet_dcache_clean((vm_offset_t)rbb.va, (unsigned)rbb.size);
++	g_wr(R_CP_RB_WPTR, rb_wptr & (RG_RBN - 1));
++	int ok = 0;
++	for (int spin = 0; spin < 2000; spin++) {
++		sweet_dcache_flush((vm_offset_t)memb.va + 0x200, 64);
++		if ((int32_t)(m[0x80] - fence) >= 0) {
++			ok = 1;
++			break;
++		}
++		IODelay(50);
++	}
++	sweet_dcache_flush((vm_offset_t)memb.va + 0x300, 32);
++	for (int k = 0; k < 8; k++) {
++		out[k] = m[0xc0 + k];
++	}
++	IOLockUnlock(rg_lock);
++	return ok ? 0 : -3;
 +}
 +
 +extern "C" void volcano_rg_stop(void) { rg_ready = false; }
