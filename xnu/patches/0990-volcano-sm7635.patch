@@ -14603,7 +14603,7 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..76127fc
+index 0000000..1615376
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
 @@ -0,0 +1,2771 @@
@@ -16778,7 +16778,7 @@ index 0000000..76127fc
 +extern "C" bool
 +volcano_rg_parameter(uint32_t which, uint64_t *value)
 +{
-+	uint32_t chip = 0x44030000, gmem = 0x100000;
++	uint32_t chip = 0x44030000, gmem = 0xa0000;       /* A810 GMEM: CCU colour cache (128K) works up to offset 0x80000 (log430) */
 +	PE_parse_boot_argn("vchipid", &chip, sizeof(chip));
 +	PE_parse_boot_argn("vgmem", &gmem, sizeof(gmem));
 +	switch (which) {
