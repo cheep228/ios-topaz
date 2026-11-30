@@ -495,10 +495,10 @@ index 94c7552..1a5a91a 100644
  		return 0;
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
-index 0000000..4caadc0
+index 0000000..ff26035
 --- /dev/null
 +++ b/bsd/dev/sweet_glyph.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,280 @@
 +/*
 + * sweet_glyph.c: Nothing Phone 3a (volcano) Glyph LEDs.
 + * AW20036 36-channel LED matrix driver on QUP1 SE0 (Linux i2c-7) at 0x3a.
@@ -760,6 +760,25 @@ index 0000000..4caadc0
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_test, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    0, 0, sysctl_sweet_gpu_test, "S", "GPU A2D self test");
++
++/* kern.sweet_gpu_regs: 0x2c00 GPU register reads (VolcanoAdreno.cpp volcano_rg_regs) */
++extern int volcano_rg_regs(uint32_t *out, uint32_t n) __attribute__((weak));
++static uint32_t sweet_gpu_regbuf[0x2c00];
++static int
++sysctl_sweet_gpu_regs SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (volcano_rg_regs == NULL) {
++		return ENOTSUP;
++	}
++	int k = volcano_rg_regs(sweet_gpu_regbuf, 0x2c00);
++	if (k <= 0) {
++		return EBUSY;
++	}
++	return SYSCTL_OUT(req, sweet_gpu_regbuf, 4 * (size_t)k);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_regs, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_regs, "S", "GPU registers");
 diff --git a/bsd/dev/sweet_i2c13.c b/bsd/dev/sweet_i2c13.c
 new file mode 100644
 index 0000000..a418268
@@ -14577,10 +14596,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..c80b843
+index 0000000..415ced4
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2732 @@
+@@ -0,0 +1,2757 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -17102,6 +17121,31 @@ index 0000000..c80b843
 +	out[8] = chg;
 +	IOLockUnlock(rg_lock);
 +	return ok ? 0 : -3;
++}
++
++/* kern.sweet_gpu_regs: MMIO reads (BR aperture) of 0x8000-0x8fff, 0x9000-0x9fff, 0xa800-0xafff, 0xb000-0xb3ff, GPU idle only */
++extern "C" int
++volcano_rg_regs(uint32_t *out, uint32_t n)
++{
++	static const uint32_t rng[][2] = { { 0x8000, 0x1000 }, { 0x9000, 0x1000 }, { 0xa800, 0x800 }, { 0xb000, 0x400 } };
++	if (!rg_ready || n < 0x2c00) {
++		return -1;
++	}
++	IOLockLock(rg_lock);
++	if ((g_rd(R_RBBM_STATUS) & ~1u) != 0) {
++		IOLockUnlock(rg_lock);
++		return -2;
++	}
++	aperture(PIPE_BR);
++	uint32_t k = 0;
++	for (uint32_t r = 0; r < 4; r++) {
++		for (uint32_t i = 0; i < rng[r][1]; i++) {
++			out[k++] = g_rd(rng[r][0] + i);
++		}
++	}
++	aperture(0);
++	IOLockUnlock(rg_lock);
++	return (int)k;
 +}
 +
 +extern "C" void volcano_rg_stop(void) { rg_ready = false; }
