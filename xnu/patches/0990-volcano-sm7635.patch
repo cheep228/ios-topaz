@@ -495,10 +495,10 @@ index 94c7552..1a5a91a 100644
  		return 0;
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
-index 0000000..7fe0dfc
+index 0000000..4caadc0
 --- /dev/null
 +++ b/bsd/dev/sweet_glyph.c
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,261 @@
 +/*
 + * sweet_glyph.c: Nothing Phone 3a (volcano) Glyph LEDs.
 + * AW20036 36-channel LED matrix driver on QUP1 SE0 (Linux i2c-7) at 0x3a.
@@ -734,6 +734,32 @@ index 0000000..7fe0dfc
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    0, 0, sysctl_sweet_gpu_peek, "S", "GPU memory peek");
++
++/* kern.sweet_gpu_test: write a mode, read the kernel's own A2D fill result (VolcanoAdreno.cpp volcano_rg_selftest) */
++extern int volcano_rg_selftest(uint32_t mode, uint32_t *out) __attribute__((weak));
++static int
++sysctl_sweet_gpu_test SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t out[10] = { 0 };
++	uint32_t mode = 0;
++	int error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, &mode, sizeof(mode));
++	if (error) {
++		return error;
++	}
++	if (volcano_rg_selftest == NULL) {
++		return ENOTSUP;
++	}
++	out[9] = (uint32_t)volcano_rg_selftest(mode, out);
++	return SYSCTL_OUT(req, out, sizeof(out));
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_test, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_test, "S", "GPU A2D self test");
 diff --git a/bsd/dev/sweet_i2c13.c b/bsd/dev/sweet_i2c13.c
 new file mode 100644
 index 0000000..a418268
@@ -14551,10 +14577,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..4927e79
+index 0000000..c80b843
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2639 @@
+@@ -0,0 +1,2732 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -16981,6 +17007,99 @@ index 0000000..4927e79
 +	for (int k = 0; k < 8; k++) {
 +		out[k] = m[0xc0 + k];
 +	}
++	IOLockUnlock(rg_lock);
++	return ok ? 0 : -3;
++}
++
++/* kern.sweet_gpu_test: the boot A2D solid fill (known good), now on the RG ring after Mesa ran, 16x16 into memb + 0x2000.
++ * mode bit0 tiled dest (TILE6_3 like Mesa), bit1 Mesa's RB_CCU_CACHE_CNTL 0x006800a8 first, bit2 regs via CP_NON_CONTEXT_REG_BUNCH,
++ * bit3 pitch 256 B (Mesa's) instead of 64 B. out[0..7] = first 8 px, out[8] = changed px count, out[9] = status */
++extern "C" int
++volcano_rg_selftest(uint32_t mode, uint32_t *out)
++{
++	if (!rg_ready || memb.va == NULL) {
++		return -1;
++	}
++	IOLockLock(rg_lock);
++	for (int spin = 0; rg_ring_free() < 160 && spin < 20000; spin++) {
++		IODelay(100);
++	}
++	if (rg_ring_free() < 160) {
++		IOLockUnlock(rg_lock);
++		return -2;
++	}
++	volatile uint32_t *m = (volatile uint32_t *)memb.va;
++	volatile uint32_t *px = m + 0x800;                      /* memb + 0x2000, 0x1000 bytes */
++	for (int i = 0; i < 0x400; i++) {
++		px[i] = 0x11111111;
++	}
++	sweet_dcache_flush((vm_offset_t)memb.va + 0x2000, 0x1000);
++	const uint32_t fmt = 0x30;
++	const uint32_t blit = (1u << 7) | (fmt << 8) | (0xfu << 20);
++	const uint64_t dst = memb.iova + 0x2000;
++	const uint32_t pitch = (mode & 8) ? 256 : 64;
++	uint32_t regs[][2] = {
++		{ 0x8c00, blit }, { 0x8500, blit }, { 0xb2d2, 0x20000000 }, { 0xa9bf, (fmt << 3) | (0xfu << 12) }, { 0x8c01, 0 },
++		{ 0x8c17, fmt | ((mode & 1) ? 0x300 : 0) }, { 0x8c18, (uint32_t)dst }, { 0x8c19, (uint32_t)(dst >> 32) }, { 0x8c1a, pitch >> 6 },
++		{ 0x8c2c, 0xff }, { 0x8c2d, 0x80 }, { 0x8c2e, 0x40 }, { 0x8c2f, 0xff },
++		{ 0x8501, 0 }, { 0x8502, 0 }, { 0x8503, 0 }, { 0x8504, 0 }, { 0x8505, 0 }, { 0x8506, 15 | (15 << 16) },
++	};
++	const uint32_t nr = sizeof(regs) / sizeof(regs[0]);
++	rg_emit(pkt7(23, 1));
++	rg_emit((1u << 31) | (1u << 27) | 1);
++	if (mode & 2) {
++		rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (0x88e5u << 8) | (pm4_parity(0x88e5) << 27));
++		rg_emit(0x006800a8);
++	}
++	rg_emit(pkt7(0x65, 1));
++	rg_emit(12);
++	if (mode & 4) {
++		rg_emit(pkt7(0x5d, 2 + 2 * nr));
++		rg_emit(1);
++		rg_emit(0);
++		for (uint32_t i = 0; i < nr; i++) {
++			rg_emit(regs[i][0]);
++			rg_emit(regs[i][1]);
++		}
++	} else {
++		for (uint32_t i = 0; i < nr; i++) {
++			rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (regs[i][0] << 8) | (pm4_parity(regs[i][0]) << 27));
++			rg_emit(regs[i][1]);
++		}
++	}
++	rg_emit(pkt7(0x2c, 1)); rg_emit(3);                     /* CP_BLIT BLIT_OP_SCALE */
++	rg_emit(pkt7(0x46, 1)); rg_emit(0x21);
++	rg_emit(pkt7(0x46, 1)); rg_emit(0x31);
++	rg_emit(pkt7(0x26, 0));
++	if (++rg_seqno == 0) {
++		rg_seqno = 1;
++	}
++	uint32_t fence = rg_seqno;
++	rg_emit(pkt7(61, 3));
++	rg_emit((uint32_t)(memb.iova + 0x200));
++	rg_emit((uint32_t)((memb.iova + 0x200) >> 32));
++	rg_emit(fence);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	sweet_dcache_clean((vm_offset_t)rbb.va, (unsigned)rbb.size);
++	g_wr(R_CP_RB_WPTR, rb_wptr & (RG_RBN - 1));
++	int ok = 0;
++	for (int spin = 0; spin < 2000; spin++) {
++		sweet_dcache_flush((vm_offset_t)memb.va + 0x200, 64);
++		if ((int32_t)(m[0x80] - fence) >= 0) {
++			ok = 1;
++			break;
++		}
++		IODelay(50);
++	}
++	sweet_dcache_flush((vm_offset_t)memb.va + 0x2000, 0x1000);
++	uint32_t chg = 0;
++	for (int i = 0; i < 0x400; i++) {
++		chg += px[i] != 0x11111111;
++	}
++	for (int k = 0; k < 8; k++) {
++		out[k] = px[k];
++	}
++	out[8] = chg;
 +	IOLockUnlock(rg_lock);
 +	return ok ? 0 : -3;
 +}
