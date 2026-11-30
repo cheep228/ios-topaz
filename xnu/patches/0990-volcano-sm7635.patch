@@ -5618,6 +5618,52 @@ index 1d3ee17..cd2d642 100644
 +	IOLog("SHOT end\n");
 +}
 +#endif /* VOLCANO */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index e17297a..a20e170 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -130,6 +130,22 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+ 	sweet_scanout_h[1] = h2;
+ }
+ 
++/*
++ * Volcano (A810, RedwoodGPU over VolcanoAdreno): boot-arg vsurf=1 gives surfaces the 64 guard rows
++ * past the picture that RedwoodGPU wants before it hands a surface's memory to the GPU (the GPU
++ * writes whole tiles), without gpu=1 (which starts TopazAdreno, the Adreno 610 of topaz).
++ */
++static bool
++sweet_vsurf(void)
++{
++	static int v = -1;
++	if (v < 0) {
++		uint32_t on = 0;
++		v = PE_parse_boot_argn("vsurf", &on, sizeof(on)) && on != 0;
++	}
++	return v != 0;
++}
++
+ static bool
+ sweet_scanout_eligible(const SweetSurface *s)
+ {
+@@ -1039,7 +1055,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			 */
+ 			IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-			    s->allocSize, 0x00000000fffff000ull);
++			    sweet_vsurf() ? sweet_round_upage(s->allocSize + 64ull * s->bytesPerRow) : s->allocSize,
++			    0x00000000fffff000ull);
+ 			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+ 			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
+ 				cmem->release();
+@@ -1072,7 +1089,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			static int gpu_low = -1;        /* boot-arg gpu=1: surfaces the Adreno draws into stay below 4 GiB */
+ 			if (gpu_low < 0) {
+ 				uint32_t on = 0;
+-				gpu_low = PE_parse_boot_argn("gpu", &on, sizeof(on)) && on != 0;
++				gpu_low = (PE_parse_boot_argn("gpu", &on, sizeof(on)) && on != 0) || sweet_vsurf();
+ 			}
+ 			/*
+ 			 * gpu=1: physically contiguous memory (up to 16 MB: a full screen, 1125x2436, is 11 MB), so that the Adreno, whose
 diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
 index 16da336..6d0c697 100644
 --- a/iokit/Kernel/arm/TopazAdreno.cpp
