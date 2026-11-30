@@ -4955,7 +4955,7 @@ index 7a32a23..1d10d4b 100644
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
-index a4e5569..c06ce12 100644
+index a4e5569..d176f00 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
 @@ -65,6 +65,11 @@ void redwood_gpu_unmap(uint64_t address, uint64_t size);
@@ -4970,7 +4970,17 @@ index a4e5569..c06ce12 100644
  bool redwood_gpu_done(uint32_t fence);
  uint32_t redwood_gpu_last(void);
  void redwood_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
-@@ -1081,6 +1086,52 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1048,6 +1053,9 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		if (b->surface != NULL && b->surface->gpuPool) {
+ 			continue;                       /* topaz: GPU pool memory is write-combined: nothing in the cache */
+ 		}
++		if (b->surface != NULL && b->surface->scanoutSlot >= 0 && b->surface->mapCache == kIOMapWriteCombineCache) {
++			continue;                       /* volcano vsurf=1: backboardd's screens, write-combined (SweetSurface.cpp) */
++		}
+ 		if (b->surface != NULL) {
+ 			uint32_t seed = *(volatile uint32_t *) ((uint8_t *) b->surface->state->getBytesNoCopy() + 0xc);
+ 
+@@ -1081,6 +1089,52 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		addresses[count] = b->address + cmds[i].submit_offset;
  		words[count++] = cmds[i].size / 4;
  	}
@@ -5023,7 +5033,7 @@ index a4e5569..c06ce12 100644
  	request->fence = redwood_gpu_submit(addresses, words, count);
  	if (gpu_log && request->fence != 0) {
  		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
-@@ -1271,6 +1322,8 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -1271,6 +1325,8 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  			if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
  				waitOver(&r.cpuPrep.timeout, redwood_gpu_last());
  			}
@@ -5643,10 +5653,18 @@ index 1d3ee17..cd2d642 100644
 +}
 +#endif /* VOLCANO */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index e17297a..a20e170 100644
+index e17297a..2379cd1 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -130,6 +130,22 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -48,6 +48,7 @@
+ 
+ /* topaz GPU (TopazAdreno.cpp): the GPU pool below 4 GiB */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ extern "C" void topaz_gpu_pool_free(uint64_t pa, uint64_t size);
+ extern "C" IOMemoryDescriptor *topaz_gpu_pool_md(uint64_t pa, uint64_t size);
+ 
+@@ -130,6 +131,22 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
  	sweet_scanout_h[1] = h2;
  }
  
@@ -5669,7 +5687,7 @@ index e17297a..a20e170 100644
  static bool
  sweet_scanout_eligible(const SweetSurface *s)
  {
-@@ -1039,7 +1055,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -1039,7 +1056,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			 */
  			IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
  			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
@@ -5679,7 +5697,25 @@ index e17297a..a20e170 100644
  			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
  			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
  				cmem->release();
-@@ -1072,7 +1089,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -1057,6 +1075,17 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				if (va != 0) {
+ 					bzero((void *)va, s->allocSize);
+ 				}
++				/*
++				 * vsurf=1: backboardd's screens are drawn by the GPU and read by the display, never by
++				 * this processor: write-combined for backboardd, out of the cache once now, and
++				 * RedwoodGPU need not push 11 MB out of the cache for every submission (8-16 ms a frame).
++				 */
++				char who[32];
++				proc_selfname(who, sizeof(who));
++				if (sweet_vsurf() && va != 0 && strcmp(who, "backboardd") == 0) {
++					sweet_dcache_flush(va, (unsigned)cmem->getLength());
++					s->mapCache = kIOMapWriteCombineCache;
++				}
+ 				if (!sweet_surface_publish(s)) {
+ 					ret = kIOReturnNoResources;
+ 				}
+@@ -1072,7 +1101,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			static int gpu_low = -1;        /* boot-arg gpu=1: surfaces the Adreno draws into stay below 4 GiB */
  			if (gpu_low < 0) {
  				uint32_t on = 0;
