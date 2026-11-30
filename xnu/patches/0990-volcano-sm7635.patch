@@ -143,7 +143,7 @@ index 7fd9be1..f61e54a 100644
  
  #if CONFIG_MACF
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
-index 94c7552..1a5a91a 100644
+index 94c7552..7177870 100644
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
 @@ -8,6 +8,8 @@
@@ -155,7 +155,7 @@ index 94c7552..1a5a91a 100644
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  int sweet_cpufreq_max(void);
-@@ -18,10 +20,336 @@ int sweet_cpufreq_max(void);
+@@ -18,10 +20,337 @@ int sweet_cpufreq_max(void);
  #define CPUFREQ_PERF_STATE      0x920u
  #define CPUFREQ_LUT_MAX         12
  
@@ -264,6 +264,7 @@ index 94c7552..1a5a91a 100644
 +}
 +
 +#include <sys/proc.h>
++#include <sys/sysctl.h>
 +#include <mach/task_info.h>
 +extern kern_return_t task_info(task_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
 +extern task_t proc_task(proc_t);
@@ -493,6 +494,29 @@ index 94c7552..1a5a91a 100644
  	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
  	if (!on) {
  		return 0;
+@@ -52,3 +381,22 @@ sweet_cpufreq_max(void)
+ 	return 0;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
++
++/* kern.sweet_bind: write a CPU number to run the calling thread on that CPU only, -1 to let it go again */
++extern int sweet_bind_cpu(int cpu);
++static int
++sweet_bind_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int cpu = -2, error = sysctl_handle_int(oidp, &cpu, 0, req);
++
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (cpu < -1 || cpu >= 8) {
++		return EINVAL;
++	}
++	return sweet_bind_cpu(cpu) == 0 ? 0 : ENXIO;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_bind, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
++    sweet_bind_sysctl, "I", "bind the calling thread to a CPU (-1: none)");
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
 index 0000000..fcf4b19
@@ -17790,10 +17814,16 @@ index 9fd1cb9..8734854 100644
  #if !VMAPPLE && !defined(SWEET)
  	MOV64   x1, SCTLR_EL1_DEFAULT
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
-index 9429767..b476cbd 100644
+index 9429767..8c664d4 100644
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
-@@ -14,11 +14,11 @@
+@@ -10,15 +10,17 @@
+ #if defined(SWEET)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
++#include <kern/sched_prim.h>
++#include <kern/processor.h>
+ 
  #if defined(TOPAZ_4K)
  static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x5c000000;  /* topaz splash */
  #else
@@ -17807,7 +17837,7 @@ index 9429767..b476cbd 100644
  #define EARLY_STRIDE (4320u / 4)
  #define EARLY_SCALE 2u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
-@@ -43,9 +43,87 @@ sweet_early_clear_row(void)
+@@ -43,9 +45,87 @@ sweet_early_clear_row(void)
  	}
  }
  
@@ -17895,7 +17925,7 @@ index 9429767..b476cbd 100644
  	if (early_disabled) {
  		return;
  	}
-@@ -93,6 +171,9 @@ sweet_early_string(const char *s)
+@@ -93,6 +173,9 @@ sweet_early_string(const char *s)
  void
  sweet_early_mark(unsigned int stage, const char *label)
  {
@@ -17905,7 +17935,7 @@ index 9429767..b476cbd 100644
  	if (early_disabled || stage > 20) {
  		return;
  	}
-@@ -133,6 +214,9 @@ void
+@@ -133,6 +216,9 @@ void
  sweet_early_relocate(uint64_t base)
  {
  	sweet_early_mark(8, "leaving bootstrap TTBR0");
@@ -17915,6 +17945,31 @@ index 9429767..b476cbd 100644
  	early_fb = (volatile uint32_t *)(uintptr_t)base;
  	__asm__ volatile("dsb sy" ::: "memory");
  	sweet_early_mark(9, "kernel framebuffer VA live");
+@@ -145,3 +231,24 @@ sweet_early_disable(void)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ #endif /* SWEET */
++
++/*
++ * kern.sweet_bind (bsd/dev/sweet_cpufreq.c): the calling thread runs on that CPU only (-1: anywhere
++ * again). backboardd's CoreAnimation render thread asks for a big core (eagl.c): the scheduler here
++ * knows nothing of big and little cores, and frames drawn on an A520 took twice as long.
++ */
++int
++sweet_bind_cpu(int cpu)
++{
++	processor_t p = PROCESSOR_NULL;
++
++	if (cpu >= 0) {
++		p = cpu_to_processor(cpu);
++		if (p == PROCESSOR_NULL) {
++			return -1;
++		}
++	}
++	thread_bind(p);
++	thread_block(THREAD_CONTINUE_NULL);
++	return 0;
++}
 diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
 index d7a25f2..1789bec 100644
 --- a/osfmk/arm64/sweet_early.h
