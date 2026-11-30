@@ -495,10 +495,10 @@ index 94c7552..1a5a91a 100644
  		return 0;
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
-index 0000000..ff26035
+index 0000000..fcf4b19
 --- /dev/null
 +++ b/bsd/dev/sweet_glyph.c
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,287 @@
 +/*
 + * sweet_glyph.c: Nothing Phone 3a (volcano) Glyph LEDs.
 + * AW20036 36-channel LED matrix driver on QUP1 SE0 (Linux i2c-7) at 0x3a.
@@ -736,26 +736,33 @@ index 0000000..ff26035
 +    0, 0, sysctl_sweet_gpu_peek, "S", "GPU memory peek");
 +
 +/* kern.sweet_gpu_test: write a mode, read the kernel's own A2D fill result (VolcanoAdreno.cpp volcano_rg_selftest) */
-+extern int volcano_rg_selftest(uint32_t mode, uint32_t *out) __attribute__((weak));
++extern int volcano_rg_selftest(uint32_t mode, uint32_t *out, const uint32_t *pairs, uint32_t npairs) __attribute__((weak));
++static uint32_t sweet_gpu_testin[1 + 2 * 512];
 +static int
 +sysctl_sweet_gpu_test SYSCTL_HANDLER_ARGS
 +{
 +#pragma unused(oidp, arg1, arg2)
 +	uint32_t out[10] = { 0 };
 +	uint32_t mode = 0;
++	size_t inlen;
 +	int error;
 +
 +	if (req->newptr == USER_ADDR_NULL) {
 +		return EINVAL;
 +	}
-+	error = SYSCTL_IN(req, &mode, sizeof(mode));
++	inlen = req->newlen;
++	if (inlen < 4 || inlen > sizeof(sweet_gpu_testin)) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, sweet_gpu_testin, inlen);
++	mode = sweet_gpu_testin[0];
 +	if (error) {
 +		return error;
 +	}
 +	if (volcano_rg_selftest == NULL) {
 +		return ENOTSUP;
 +	}
-+	out[9] = (uint32_t)volcano_rg_selftest(mode, out);
++	out[9] = (uint32_t)volcano_rg_selftest(mode, out, sweet_gpu_testin + 1, (uint32_t)((inlen - 4) / 8));
 +	return SYSCTL_OUT(req, out, sizeof(out));
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_test, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -14596,10 +14603,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..415ced4
+index 0000000..65b13f6
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2757 @@
+@@ -0,0 +1,2765 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -17034,16 +17041,19 @@ index 0000000..415ced4
 + * mode bit0 tiled dest (TILE6_3 like Mesa), bit1 Mesa's RB_CCU_CACHE_CNTL 0x006800a8 first, bit2 regs via CP_NON_CONTEXT_REG_BUNCH,
 + * bit3 pitch 256 B (Mesa's) instead of 64 B. out[0..7] = first 8 px, out[8] = changed px count, out[9] = status */
 +extern "C" int
-+volcano_rg_selftest(uint32_t mode, uint32_t *out)
++volcano_rg_selftest(uint32_t mode, uint32_t *out, const uint32_t *pairs, uint32_t npairs)
 +{
++	if (npairs > 512) {
++		npairs = 512;
++	}
 +	if (!rg_ready || memb.va == NULL) {
 +		return -1;
 +	}
 +	IOLockLock(rg_lock);
-+	for (int spin = 0; rg_ring_free() < 160 && spin < 20000; spin++) {
++	for (int spin = 0; rg_ring_free() < 160 + 2 * npairs && spin < 20000; spin++) {
 +		IODelay(100);
 +	}
-+	if (rg_ring_free() < 160) {
++	if (rg_ring_free() < 160 + 2 * npairs) {
 +		IOLockUnlock(rg_lock);
 +		return -2;
 +	}
@@ -17069,6 +17079,11 @@ index 0000000..415ced4
 +	if (mode & 2) {
 +		rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (0x88e5u << 8) | (pm4_parity(0x88e5) << 27));
 +		rg_emit(0x006800a8);
++	}
++	for (uint32_t i = 0; i < npairs; i++) {                 /* caller-supplied register restores (bisect Mesa leftovers) */
++		uint32_t r = pairs[2 * i] & 0xffff;
++		rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (r << 8) | (pm4_parity(r) << 27));
++		rg_emit(pairs[2 * i + 1]);
 +	}
 +	rg_emit(pkt7(0x65, 1));
 +	rg_emit(12);
