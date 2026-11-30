@@ -14603,10 +14603,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..65b13f6
+index 0000000..76127fc
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2765 @@
+@@ -0,0 +1,2771 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -17079,6 +17079,12 @@ index 0000000..65b13f6
 +	if (mode & 2) {
 +		rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (0x88e5u << 8) | (pm4_parity(0x88e5) << 27));
 +		rg_emit(0x006800a8);
++	}
++	if (mode & 0x10000) {                                   /* caller-supplied raw PM4 dwords */
++		for (uint32_t i = 0; i < 2 * npairs; i++) {
++			rg_emit(pairs[i]);
++		}
++		npairs = 0;
 +	}
 +	for (uint32_t i = 0; i < npairs; i++) {                 /* caller-supplied register restores (bisect Mesa leftovers) */
 +		uint32_t r = pairs[2 * i] & 0xffff;
