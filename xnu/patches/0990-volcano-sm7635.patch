@@ -5653,7 +5653,7 @@ index 1d3ee17..cd2d642 100644
 +}
 +#endif /* VOLCANO */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index e17297a..2379cd1 100644
+index e17297a..670d4ce 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -48,6 +48,7 @@
@@ -5697,7 +5697,7 @@ index e17297a..2379cd1 100644
  			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
  			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
  				cmem->release();
-@@ -1057,6 +1075,17 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -1057,6 +1075,18 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  				if (va != 0) {
  					bzero((void *)va, s->allocSize);
  				}
@@ -5708,14 +5708,15 @@ index e17297a..2379cd1 100644
 +				 */
 +				char who[32];
 +				proc_selfname(who, sizeof(who));
-+				if (sweet_vsurf() && va != 0 && strcmp(who, "backboardd") == 0) {
++				uint32_t wc = 1;
++				if (sweet_vsurf() && va != 0 && strcmp(who, "backboardd") == 0 && !(PE_parse_boot_argn("vsurfwc", &wc, sizeof(wc)) && wc == 0)) {
 +					sweet_dcache_flush(va, (unsigned)cmem->getLength());
 +					s->mapCache = kIOMapWriteCombineCache;
 +				}
  				if (!sweet_surface_publish(s)) {
  					ret = kIOReturnNoResources;
  				}
-@@ -1072,7 +1101,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -1072,7 +1102,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			static int gpu_low = -1;        /* boot-arg gpu=1: surfaces the Adreno draws into stay below 4 GiB */
  			if (gpu_low < 0) {
  				uint32_t on = 0;
