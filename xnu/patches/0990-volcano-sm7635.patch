@@ -5893,7 +5893,7 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..bc136f8 100644
+index 6bfe1a2..e6a23d6 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
 @@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
@@ -5962,9 +5962,11 @@ index 6bfe1a2..bc136f8 100644
 +static uint64_t a_st[2] = { 9, 9 }, a_res[2] = { 9, 9 };
 +static uint32_t a_order = 1;
 +
-+static bool
+ static bool
+-adsp_load(void)
 +pas_auth(uint32_t pas_id, int slot)
-+{
+ {
+-	int64_t mdt_size = topaz_part_fw_size("image/adsp.mdt");
 +	uint64_t res = 0;
 +	uint64_t st = topaz_scm(SCM_FN(SCM_SVC_PIL, PIL_AUTH_RESET), 1, pas_id, 0, 0, &res);
 +	LOG("PAS auth_and_reset %x: ret=%llx res=%llx", pas_id, st, res);
@@ -5972,11 +5974,9 @@ index 6bfe1a2..bc136f8 100644
 +	return st == 0 && res == 0;
 +}
 +
- static bool
--adsp_load(void)
++static bool
 +pas_load(const char *base, uint32_t pas_id, uint32_t carve_pa, uint32_t carve_size, bool do_auth = true, int slot = -1)
- {
--	int64_t mdt_size = topaz_part_fw_size("image/adsp.mdt");
++{
 +	char mdt_name[32];
 +	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", base);
 +	int64_t mdt_size = topaz_part_fw_size(mdt_name);
@@ -6212,7 +6212,7 @@ index 6bfe1a2..bc136f8 100644
  
  /* APM_CMD_SHARED_MEM_MAP_REGIONS, raw (no apm_cmd_header); msw 1 = the SMMU SID offset */
  static bool
-@@ -1564,39 +1657,272 @@ sg_cmd(uint32_t opcode)
+@@ -1564,39 +1657,275 @@ sg_cmd(uint32_t opcode)
  static bool
  graph_open(uint64_t ring_pa, uint32_t ring_bytes, uint64_t pos_pa)
  {
@@ -6244,7 +6244,7 @@ index 6bfe1a2..bc136f8 100644
 +			}
 +		}
 +	}
-+	if (volc && gvar == 2) {                        /* fix162: graph position 4 (global device), as the ACDB device SGs */
++	if (volc && gvar == 99) {                       /* fix162 variant, off since fix166 */
 +		for (uint32_t i = 0; i + 2 < on; i++) {
 +			if (op[i] == 0x08001012u && op[i + 1] == 4) {
 +				op[i + 2] = 4;
@@ -6263,6 +6263,9 @@ index 6bfe1a2..bc136f8 100644
  	uint32_t intf[8] = { DMA, 0x08001063, 12, 0, 1, 2, 3, 0 };          /* RXTX, RX_1, channels 0x3 */
 +	/* volcano: PARAM_ID_I2S_INTF_CFG LPAIF, PRIMARY, SD0, WS internal (master) */
 +	uint32_t i2s[8] = { DMA, 0x08001019, 12, 0, 0, 0, 1u | (1u << 16), 0 };
++	if (volc && (gvar == 1 || gvar == 2)) {          /* fix166: SD1 / QUAD01 */
++		i2s[6] = (gvar == 1 ? 2u : 5u) | (1u << 16);
++	}
 +	uint32_t fsf[6] = { DMA, 0x08001018, 4, 0, 1, 0 };
  
 -	ok = ok && apm(APM_SET_CFG, true, mf, 12) && apm(APM_SET_CFG, true, pc, 12) && apm(APM_SET_CFG, true, ep, 8) &&
@@ -6493,7 +6496,7 @@ index 6bfe1a2..bc136f8 100644
  
  	if (ring == NULL || pos == NULL) {
  		LOG("tone: no pool memory");
-@@ -1604,24 +1930,34 @@ tone_test(unsigned seconds)
+@@ -1604,33 +1933,71 @@ tone_test(unsigned seconds)
  	}
  	for (uint32_t f = 0; f < frames; f++) {
  		uint32_t k = f % 48, a = k % 24;
@@ -6511,16 +6514,37 @@ index 6bfe1a2..bc136f8 100644
 +		}
  	}
  	mb();
- 	if (!graph_open(ring_pa, bytes, pos_pa) || !sg_cmd(APM_GRAPH_START)) {
+-	if (!graph_open(ring_pa, bytes, pos_pa) || !sg_cmd(APM_GRAPH_START)) {
++	if (!graph_open(ring_pa, bytes, pos_pa)) {
  		LOG("tone: graph failed");
  		return;
  	}
 -	if (!ports_up) {
 -		ports_and_pa();
 -		ports_up = true;
++	if (volc && gvar == 3) {                        /* fix166: amps up before the clocks */
++		tfa_power(true);
+ 	}
+-	amp_on(true);
+-	lw(RX_MACRO + 0x514, (uint32_t)vol_db & 0xFF);
+-	lw(RX_MACRO + 0x518, 0x04);
+-	lw(RX_MACRO + 0x500, 0x24);                         /* RX2 path on */
+-	LOG("t=%u.%03u tone: playing %u s at %d dB", T, seconds, vol_db);
++	if (!sg_cmd(APM_GRAPH_START)) {
++		LOG("tone: graph start failed");
++		return;
++	}
 +	if (volc) {
 +		IOSleep(20);                                    /* the I2S clocks run now */
-+		tfa_power(true);
++		if (gvar == 3) {
++			static const uint8_t am[2] = { 0x34, 0x35 };
++			for (unsigned k = 0; k < 2; k++) {
++				tfa_bf(am[k], 0x0030, 0);
++				tfa_bf(am[k], 0x0030, 1);           /* AMPE again with the clocks running */
++			}
++		} else {
++			tfa_power(true);
++		}
 +	} else {
 +		if (!ports_up) {
 +			ports_and_pa();
@@ -6530,16 +6554,21 @@ index 6bfe1a2..bc136f8 100644
 +		lw(RX_MACRO + 0x514, (uint32_t)vol_db & 0xFF);
 +		lw(RX_MACRO + 0x518, 0x04);
 +		lw(RX_MACRO + 0x500, 0x24);                         /* RX2 path on */
- 	}
--	amp_on(true);
--	lw(RX_MACRO + 0x514, (uint32_t)vol_db & 0xFF);
--	lw(RX_MACRO + 0x518, 0x04);
--	lw(RX_MACRO + 0x500, 0x24);                         /* RX2 path on */
- 	LOG("t=%u.%03u tone: playing %u s at %d dB", T, seconds, vol_db);
++	}
++	LOG("t=%u.%03u tone: playing %u s at %d dB (variant %u)", T, seconds, vol_db, gvar);
++	unsigned nextlog = 300;
  	for (unsigned t = ms(); ms() - t < seconds * 1000;) {
  		if (!glink_poll()) {
-@@ -1629,8 +1965,12 @@ tone_test(unsigned seconds)
+ 			IOSleep(2);
  		}
++		if (volc && ms() - t >= nextlog) {              /* fix166 */
++			nextlog += 700;
++			uint16_t a0 = 0, a11 = 0, a14 = 0, b0 = 0, b11 = 0, b14 = 0;
++			tfa_rd(0x34, 0x00, &a0); tfa_rd(0x34, 0x11, &a11); tfa_rd(0x34, 0x14, &a14);
++			tfa_rd(0x35, 0x00, &b0); tfa_rd(0x35, 0x11, &b11); tfa_rd(0x35, 0x14, &b14);
++			LOG("t=%u.%03u fix166 v%u: 34 %04x %04x %04x | 35 %04x %04x %04x (android 4218 e042 0d49) pos %u", T,
++			    gvar, a0, a11, a14, b0, b11, b14, pos[1]);
++		}
  	}
  	LOG("t=%u.%03u tone: DSP position frame %u index %u", T, pos[0], pos[1]);
 -	amp_on(false);
@@ -6553,7 +6582,7 @@ index 6bfe1a2..bc136f8 100644
  	(void)sg_cmd(APM_GRAPH_STOP);
  	(void)sg_cmd(APM_GRAPH_CLOSE);
  	LOG("t=%u.%03u tone: stopped", T);
-@@ -1654,6 +1994,8 @@ static uint8_t *ring;
+@@ -1654,6 +2021,8 @@ static uint8_t *ring;
  static volatile uint32_t *pos_buf;
  static uint64_t ring_pa, pos_pa;
  static bool stream_ready, stream_ran;
@@ -6562,7 +6591,7 @@ index 6bfe1a2..bc136f8 100644
  static volatile bool playing;
  static volatile uint32_t write_off;
  static volatile uint64_t last_write;            /* mach_absolute_time() */
-@@ -1665,20 +2007,35 @@ static bool stream_wake_flag;
+@@ -1665,20 +2034,35 @@ static bool stream_wake_flag;
  static bool
  stream_open(void)
  {
@@ -6600,7 +6629,7 @@ index 6bfe1a2..bc136f8 100644
  	int db = vol_muted ? -84 : vol_db - (int)(vol_below / 8);
  	if (db < -84) {
  		db = -84;
-@@ -1698,6 +2055,14 @@ stream_start(void)
+@@ -1698,6 +2082,14 @@ stream_start(void)
  		return;
  	}
  	stream_ran = true;
@@ -6615,7 +6644,7 @@ index 6bfe1a2..bc136f8 100644
  	if (!ports_up) {
  		ports_and_pa();
  		ports_up = true;
-@@ -1714,13 +2079,21 @@ static void
+@@ -1714,13 +2106,21 @@ static void
  stream_stop(void)
  {
  	playing = false;
@@ -6638,7 +6667,7 @@ index 6bfe1a2..bc136f8 100644
  	LOG("t=%u.%03u stream: stopped (%llu frames in, %llu dropped, %llu underruns)", T, frames_in, frames_dropped,
  	    underruns);
  }
-@@ -1753,32 +2126,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
+@@ -1753,32 +2153,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
  		return 0;
  	}
  	IOLockLock(stream_lock);
@@ -6698,7 +6727,7 @@ index 6bfe1a2..bc136f8 100644
  	last_write = mach_absolute_time();
  	IOLockUnlock(stream_lock);
  	if (!playing) {
-@@ -1884,6 +2269,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1884,6 +2296,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("no SoC mappings (see TopazModem)");
  		goto out;
  	}
@@ -6724,7 +6753,7 @@ index 6bfe1a2..bc136f8 100644
  	part = topaz_smem_partition(0, ADSP_PID);
  	LOG("apps<->adsp SMEM partition %p", part);
  	if (part == NULL) {
-@@ -1900,13 +2304,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1900,13 +2331,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	*stop_entry = 0;
@@ -6742,7 +6771,7 @@ index 6bfe1a2..bc136f8 100644
  	if ((st & 3) != 2) {
  		LOG("ADSP did not report READY (slave-kernel %08x)", st);
  		crash_reason();
-@@ -1916,13 +2323,26 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1916,13 +2350,30 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	glink_register(QCHAN, qrtr_rx);
@@ -6761,7 +6790,11 @@ index 6bfe1a2..bc136f8 100644
 +			gvar = 0;
 +			if (volc_speaker_bringup()) {
 +				if (PE_parse_boot_argn("adsp_tone", &tone, sizeof(tone)) && tone != 0) {
-+					tone_test(MIN(tone, 10u));
++					for (gvar = 0; gvar < 4; gvar++) {  /* fix166 */
++						tone_test(MIN(tone, 10u));
++						IOSleep(700);
++					}
++					gvar = 0;
 +				}
 +				if (stream_open()) {            /* fix163 */
 +					audio_dev_init();
@@ -6772,7 +6805,7 @@ index 6bfe1a2..bc136f8 100644
  			uint32_t tone = 0;
  			codec_tried = true;
  			(void)PE_parse_boot_argn("adsp_vol", &vol_db, sizeof(vol_db));
-@@ -1940,7 +2360,7 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1940,7 +2391,7 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  			crash_reason();
  			break;
  		}
@@ -6781,7 +6814,7 @@ index 6bfe1a2..bc136f8 100644
  			last_status = ms();
  			LOG("t=%u.%03u status: slave-kernel %08x, qrtr node %x hello %u, %u services, %u lookups, pd-mapper %u, "
  			    "SPF %d", T, *adsp_state, q_node, q_hello_rx, q_services, q_lookups, q_pdreqs, (int)spf_state);
-@@ -1970,6 +2390,11 @@ topaz_audio_init(void)
+@@ -1970,6 +2421,11 @@ topaz_audio_init(void)
  		return;
  	}
  	started = true;
