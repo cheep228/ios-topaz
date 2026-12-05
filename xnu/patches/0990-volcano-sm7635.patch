@@ -5893,7 +5893,7 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..9233a47 100644
+index 6bfe1a2..a11b2c7 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
 @@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
@@ -6775,7 +6775,25 @@ index 6bfe1a2..9233a47 100644
  
  struct topaz_audio_volume_arg { uint32_t below, muted; };
  #define TOPAZ_AUDIO_SET_VOLUME  _IOW('r', 1, struct topaz_audio_volume_arg)
-@@ -1884,6 +2332,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1856,10 +2304,17 @@ topaz_audio_dev_alias(int major __unused)
+ {
+ }
+ 
++/* fix170: security/mac_vfs.c lets every process (sandboxed mediaserverd) use this device */
++extern "C" int topaz_audio_major;
++int topaz_audio_major = -1;
++
+ static void
+ audio_dev_init(void)
+ {
+ 	int major = cdevsw_add(-1, &ta_cdevsw);
++	if (major >= 0) {
++		topaz_audio_major = major;
++	}
+ 	if (major < 0) {
+ 		LOG("/dev/topaz-audio: no major");
+ 		return;
+@@ -1884,6 +2339,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("no SoC mappings (see TopazModem)");
  		goto out;
  	}
@@ -6801,7 +6819,7 @@ index 6bfe1a2..9233a47 100644
  	part = topaz_smem_partition(0, ADSP_PID);
  	LOG("apps<->adsp SMEM partition %p", part);
  	if (part == NULL) {
-@@ -1900,13 +2367,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1900,13 +2374,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	*stop_entry = 0;
@@ -6819,7 +6837,7 @@ index 6bfe1a2..9233a47 100644
  	if ((st & 3) != 2) {
  		LOG("ADSP did not report READY (slave-kernel %08x)", st);
  		crash_reason();
-@@ -1916,13 +2386,27 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1916,13 +2393,27 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	glink_register(QCHAN, qrtr_rx);
@@ -6850,7 +6868,7 @@ index 6bfe1a2..9233a47 100644
  			uint32_t tone = 0;
  			codec_tried = true;
  			(void)PE_parse_boot_argn("adsp_vol", &vol_db, sizeof(vol_db));
-@@ -1940,7 +2424,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1940,7 +2431,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  			crash_reason();
  			break;
  		}
@@ -6864,7 +6882,7 @@ index 6bfe1a2..9233a47 100644
  			last_status = ms();
  			LOG("t=%u.%03u status: slave-kernel %08x, qrtr node %x hello %u, %u services, %u lookups, pd-mapper %u, "
  			    "SPF %d", T, *adsp_state, q_node, q_hello_rx, q_services, q_lookups, q_pdreqs, (int)spf_state);
-@@ -1970,6 +2459,11 @@ topaz_audio_init(void)
+@@ -1970,6 +2466,11 @@ topaz_audio_init(void)
  		return;
  	}
  	started = true;
@@ -18896,3 +18914,90 @@ index cfeb976..15aac23 100644
  
  /* GICv3 register definitions; see GICv3 spec (Arm IHI 0069G) */
  #define GICD_CTLR                 0x0
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 91376bf..7d2a444 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1503,6 +1503,22 @@ mac_vnode_check_getextattr(vfs_context_t ctx, struct vnode *vp,
+ 	return error;
+ }
+ 
++/* topaz fix170: the audio device (TopazAudio.cpp) is open to every process, sandboxed or not */
++extern int topaz_audio_major __attribute__((weak));
++static inline int
++topaz_mac_exempt(struct vnode *vp)
++{
++	return vp != NULL && &topaz_audio_major != NULL && topaz_audio_major >= 0 && vnode_vtype(vp) == VCHR &&
++	       major(vnode_specrdev(vp)) == topaz_audio_major;
++}
++
++static inline int
++topaz_mac_exempt_name(const char *n, size_t len)
++{
++	return n != NULL && ((len == 13 && strncmp(n, "redwood-audio", 13) == 0) ||
++	       (len == 11 && strncmp(n, "topaz-audio", 11) == 0));
++}
++
+ int
+ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+ {
+@@ -1516,6 +1532,9 @@ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -1633,6 +1652,9 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (cnp != NULL && topaz_mac_exempt_name(cnp->cn_nameptr, (size_t)cnp->cn_namelen)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -1655,6 +1677,9 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -1678,6 +1703,9 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -2040,6 +2068,9 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -2112,6 +2143,9 @@ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
