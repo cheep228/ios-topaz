@@ -5893,7 +5893,7 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..2621b1b 100644
+index 6bfe1a2..9233a47 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
 @@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
@@ -6735,7 +6735,7 @@ index 6bfe1a2..2621b1b 100644
  	last_write = mach_absolute_time();
  	IOLockUnlock(stream_lock);
  	if (!playing) {
-@@ -1801,6 +2216,35 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
+@@ -1801,6 +2216,39 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
  #include <sys/uio.h>
  #include <sys/ioccom.h>
  #include <miscfs/devfs/devfs.h>
@@ -6759,19 +6759,23 @@ index 6bfe1a2..2621b1b 100644
 +		"/System/Library/PrivateFrameworks/AudioServerDriver.framework",
 +		"/System/Library/PrivateFrameworks/AudioServerApplication.framework",
 +	};
++	uint32_t mask = 0;                                  /* fix169: one bit a path, repeated (ramoops loses lines) */
 +	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 +		vnode_t vp = NULLVP;
 +		int e = vnode_lookup(paths[i], 0, &vp, vfs_context_kernel());
-+		LOG("fix168 %s: %s", paths[i], e == 0 ? "EXISTS" : "missing");
 +		if (e == 0) {
++			mask |= 1u << i;
 +			vnode_put(vp);
 +		}
++	}
++	for (int k = 0; k < 8; k++) {
++		LOG("@@H@@ halmask %04x @@H@@", mask);
 +	}
 +}
  
  struct topaz_audio_volume_arg { uint32_t below, muted; };
  #define TOPAZ_AUDIO_SET_VOLUME  _IOW('r', 1, struct topaz_audio_volume_arg)
-@@ -1884,6 +2328,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1884,6 +2332,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("no SoC mappings (see TopazModem)");
  		goto out;
  	}
@@ -6797,7 +6801,7 @@ index 6bfe1a2..2621b1b 100644
  	part = topaz_smem_partition(0, ADSP_PID);
  	LOG("apps<->adsp SMEM partition %p", part);
  	if (part == NULL) {
-@@ -1900,13 +2363,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1900,13 +2367,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	*stop_entry = 0;
@@ -6815,7 +6819,7 @@ index 6bfe1a2..2621b1b 100644
  	if ((st & 3) != 2) {
  		LOG("ADSP did not report READY (slave-kernel %08x)", st);
  		crash_reason();
-@@ -1916,13 +2382,27 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1916,13 +2386,27 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	glink_register(QCHAN, qrtr_rx);
@@ -6846,7 +6850,7 @@ index 6bfe1a2..2621b1b 100644
  			uint32_t tone = 0;
  			codec_tried = true;
  			(void)PE_parse_boot_argn("adsp_vol", &vol_db, sizeof(vol_db));
-@@ -1940,7 +2420,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1940,7 +2424,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  			crash_reason();
  			break;
  		}
@@ -6860,7 +6864,7 @@ index 6bfe1a2..2621b1b 100644
  			last_status = ms();
  			LOG("t=%u.%03u status: slave-kernel %08x, qrtr node %x hello %u, %u services, %u lookups, pd-mapper %u, "
  			    "SPF %d", T, *adsp_state, q_node, q_hello_rx, q_services, q_lookups, q_pdreqs, (int)spf_state);
-@@ -1970,6 +2455,11 @@ topaz_audio_init(void)
+@@ -1970,6 +2459,11 @@ topaz_audio_init(void)
  		return;
  	}
  	started = true;
