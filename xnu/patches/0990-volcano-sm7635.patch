@@ -5893,7 +5893,7 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..9c7114a 100644
+index 6bfe1a2..b296a0a 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
 @@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
@@ -6511,7 +6511,7 @@ index 6bfe1a2..9c7114a 100644
 -		int16_t v = a <= 12 ? q[a] : q[24 - a];
 +		int16_t v = a <= 12 ? (volc ? qv : q)[a] : (volc ? qv : q)[24 - a];
 +		if (volc) {                                     /* fix171: tone at 0.3 of full scale (table is 0.7) */
-+			v = (int16_t)((int32_t)v * 3 / 7);
++			v = (int16_t)((int32_t)v / 10);         /* fix172: 0.3 amplitude still sounded full: 0.07 (-20 dB) */
 +		}
  		v = k < 24 ? v : (int16_t)-v;
 -		ring[2 * f] = v;
