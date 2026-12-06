@@ -1,14 +1,15 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index c2864ab..251196e 100644
+index c2864ab..ea3f6a7 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -113,6 +113,9 @@ bsd/dev/sweet_sample.c			standard
+@@ -113,6 +113,10 @@ bsd/dev/sweet_sample.c			standard
  bsd/dev/sweet_keys.c			standard
  bsd/dev/sweet_touch.c			standard
  bsd/dev/sweet_i2c1.c			standard
 +bsd/dev/sweet_i2c13.c			standard
 +bsd/dev/sweet_i2c7.c		standard
 +bsd/dev/sweet_glyph.c		standard
++bsd/dev/sweet_bt.c		standard
  bsd/dev/sweet_cpufreq.c			standard
  bsd/dev/topaz_fw.c			standard
  bsd/dev/topaz_redwood_audio.c		standard
@@ -142,6 +143,308 @@ index 7fd9be1..f61e54a 100644
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
  #if CONFIG_MACF
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+new file mode 100755
+index 0000000..7d96484
+--- /dev/null
++++ b/bsd/dev/sweet_bt.c
+@@ -0,0 +1,296 @@
++/*
++ * volcano: WCN6750 Bluetooth HCI over HS-UART (QUP1 SE4 @0x890000, polled FIFO).
++ * Step 1 (sweetbt=1): pins 48..51 -> qup1_se4 (func 1), SE clock (GCC 0x1e3c8 RCG, vote 0x52010 bit 8),
++ * UART 8N1 at 115200, then QCA EDL_PATCH_VER (HCI 0xFC00, 0x19) and HCI_Reset; every byte from the
++ * controller is logged as "SWEET BT: rx ...". bt-en (gpio53) is driven by TopazModem w_bten at WPSS boot.
++ * Boot-args: sweetbt=1 on, btdelay=S (start after S s, default 25), btover=16|32 (oversampling),
++ * btcts=1 (honour CTS), btmhz: 7 (7.3728 MHz, default) or 19 (XO).
++ * Values: upstream Linux pinctrl-milos.c / gcc-milos.c (SM7635 = volcano), qcom_geni_serial.c.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++void sweet_bt_init(void);
++
++#define BT_SE_PA        0x00890000u
++#define BT_GCC_PA       0x00100000u
++#define BT_TLMM_PA      0x0f100000u     /* + 0x1000 * gpio: +0 CFG, +4 IN_OUT */
++#define BT_GCC_VOTE     0x52010u        /* QUP1: core 0x1 s_ahb 0x2 m_ahb 0x4 core2x 0x8, SE4 0x100 */
++#define BT_CBCR         0x1e3bcu
++#define BT_RCG          0x1e3c8u        /* gcc_qupv3_wrap1_s4_clk_src: CMD, CFG +4, M +8, N +c, D +10 */
++
++#define GENI_OUTPUT_CTRL        0x024u
++#define SE_GENI_STATUS          0x040u
++#define GENI_SER_M_CLK_CFG      0x048u
++#define GENI_SER_S_CLK_CFG      0x04cu
++#define GENI_IF_DISABLE_RO      0x064u
++#define GENI_FW_REVISION_RO     0x068u
++#define SE_GENI_CLK_SEL         0x07cu
++#define SE_GENI_DMA_MODE_EN     0x258u
++#define SE_UART_TX_TRANS_CFG    0x25cu
++#define SE_GENI_TX_PACKING_CFG0 0x260u
++#define SE_GENI_TX_PACKING_CFG1 0x264u
++#define SE_UART_TX_WORD_LEN     0x268u
++#define SE_UART_TX_STOP_BIT_LEN 0x26cu
++#define SE_UART_TX_TRANS_LEN    0x270u
++#define SE_UART_RX_TRANS_CFG    0x280u
++#define SE_GENI_RX_PACKING_CFG0 0x284u
++#define SE_GENI_RX_PACKING_CFG1 0x288u
++#define SE_UART_RX_WORD_LEN     0x28cu
++#define SE_UART_RX_STALE_CNT    0x294u
++#define SE_UART_TX_PARITY_CFG   0x2a4u
++#define SE_UART_RX_PARITY_CFG   0x2a8u
++#define SE_UART_MANUAL_RFR      0x2acu
++#define SE_GENI_M_CMD0          0x600u
++#define SE_GENI_M_CMD_CTRL      0x604u
++#define SE_GENI_M_IRQ_STATUS    0x610u
++#define SE_GENI_M_IRQ_EN        0x614u
++#define SE_GENI_M_IRQ_CLEAR     0x618u
++#define SE_GENI_S_CMD0          0x630u
++#define SE_GENI_S_CMD_CTRL      0x634u
++#define SE_GENI_S_IRQ_STATUS    0x640u
++#define SE_GENI_S_IRQ_EN        0x644u
++#define SE_GENI_S_IRQ_CLEAR     0x648u
++#define SE_GENI_TX_FIFOn        0x700u
++#define SE_GENI_RX_FIFOn        0x780u
++#define SE_GENI_TX_FIFO_STATUS  0x800u
++#define SE_GENI_RX_FIFO_STATUS  0x804u
++#define SE_GENI_TX_WATERMARK    0x80cu
++#define SE_GENI_RX_WATERMARK    0x810u
++#define SE_GENI_RX_RFR_WATERMARK 0x814u
++#define SE_GENI_IOS             0x908u
++#define SE_IRQ_EN               0xe1cu
++#define SE_HW_PARAM_0           0xe24u
++#define SE_HW_PARAM_1           0xe28u
++
++#define UART_START_TX           1u
++#define UART_START_READ         1u
++#define PACK0                   0x0007f8feu     /* 8-bit chars, 4 per FIFO word, LSB first */
++#define PACK1                   0x000ffefeu
++
++static vm_offset_t bt_se, bt_gcc;
++static volatile uint32_t *bt_pin[6];
++
++static uint32_t
++rd(vm_offset_t b, uint32_t o)
++{
++	uint32_t v = *(volatile uint32_t *)(b + o);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(b + o) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static int
++arg(const char *n, int d)
++{
++	int v = d;
++	(void)PE_parse_boot_argn(n, &v, sizeof(v));
++	return v;
++}
++
++/* RCG2 M/N: CFG src[10:8] div[4:0]=2*h-1 mode[13:12]=2 (dual edge) when m != n */
++static bool
++bt_rate(uint32_t src, uint32_t h, uint32_t m, uint32_t n)
++{
++	uint32_t cfg = (src << 8) | (h ? (2 * h - 1) : 0);
++	if (n != 0 && m != n) {
++		wr(bt_gcc, BT_RCG + 8, m & 0xffffu);
++		wr(bt_gcc, BT_RCG + 0xc, (~(n - m)) & 0xffffu);
++		wr(bt_gcc, BT_RCG + 0x10, (~n) & 0xffffu);
++		cfg |= 2u << 12;
++	}
++	wr(bt_gcc, BT_RCG + 4, cfg);
++	wr(bt_gcc, BT_RCG, rd(bt_gcc, BT_RCG) | 1u);
++	for (unsigned i = 0; i < 2000; i++) {
++		if (!(rd(bt_gcc, BT_RCG) & 1u)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++bt_pins(void)
++{
++	/* 48 CTS, 49 RFR, 50 TX, 51 RX: func 1, 2 mA; pulls as Android "active" (none, down, up, none) */
++	static const uint32_t pull[4] = { 0, 1, 3, 0 };
++	for (unsigned i = 0; i < 4; i++) {
++		if (bt_pin[i] != NULL) {
++			bt_pin[i][0] = (1u << 2) | pull[i];
++		}
++	}
++}
++
++static void
++bt_tx(const uint8_t *b, unsigned n)
++{
++	wr(bt_se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	wr(bt_se, SE_UART_TX_TRANS_LEN, n);
++	wr(bt_se, SE_GENI_M_CMD0, UART_START_TX << 27);
++	for (unsigned i = 0; i < n; i += 4) {
++		uint32_t w = 0;
++		for (unsigned k = 0; k < 4 && i + k < n; k++) {
++			w |= (uint32_t)b[i + k] << (8 * k);
++		}
++		for (unsigned t = 0; t < 2000 && (rd(bt_se, SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu) >= 15; t++) {
++			delay(10);
++		}
++		wr(bt_se, SE_GENI_TX_FIFOn, w);
++	}
++	unsigned t;
++	for (t = 0; t < 20000 && !(rd(bt_se, SE_GENI_M_IRQ_STATUS) & 1u); t++) {
++		delay(10);
++	}
++	printf("SWEET BT: tx %u bytes %02x %02x %02x %02x.. done %u m_irq %#x\n", n, b[0], n > 1 ? b[1] : 0,
++	    n > 2 ? b[2] : 0, n > 3 ? b[3] : 0, t < 20000, rd(bt_se, SE_GENI_M_IRQ_STATUS));
++	wr(bt_se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++}
++
++/* collect bytes for ms milliseconds, log them */
++static unsigned
++bt_rx(const char *what, unsigned ms)
++{
++	uint8_t buf[256];
++	unsigned got = 0;
++	for (unsigned t = 0; t < ms; t++) {
++		uint32_t st = rd(bt_se, SE_GENI_RX_FIFO_STATUS);
++		uint32_t words = st & 0x1ffffffu;
++		bool last = (st >> 31) & 1u;
++		uint32_t lastb = (st >> 28) & 7u;
++		for (uint32_t w = 0; w < words; w++) {
++			uint32_t v = rd(bt_se, SE_GENI_RX_FIFOn);
++			unsigned nb = (last && w + 1 == words && lastb) ? lastb : 4;
++			for (unsigned k = 0; k < nb && got < sizeof(buf); k++) {
++				buf[got++] = (uint8_t)(v >> (8 * k));
++			}
++		}
++		uint32_t s = rd(bt_se, SE_GENI_S_IRQ_STATUS);
++		if (s) {
++			wr(bt_se, SE_GENI_S_IRQ_CLEAR, s);
++		}
++		if (words == 0) {
++			delay(1000);
++		}
++	}
++	char line[3 * 64 + 1];
++	unsigned o = 0;
++	for (unsigned i = 0; i < got && i < 64; i++) {
++		o += (unsigned)snprintf(line + o, sizeof(line) - o, "%02x ", buf[i]);
++	}
++	line[o] = 0;
++	for (int r = 0; r < 3; r++) {
++		printf("SWEET BT: rx after %s: %u bytes: %s\n", what, got, got ? line : "-");
++	}
++	return got;
++}
++
++static void
++bt_thread(void *a __unused, wait_result_t w __unused)
++{
++	IOSleep((unsigned)arg("btdelay", 25) * 1000u);
++	bt_gcc = ml_io_map(BT_GCC_PA, 0x80000);
++	bt_se = ml_io_map(BT_SE_PA, 0x4000);
++	for (unsigned i = 0; i < 6; i++) {
++		bt_pin[i] = (volatile uint32_t *)ml_io_map(BT_TLMM_PA + 0x1000u * (48u + i), 0x1000);
++	}
++	if (!bt_gcc || !bt_se) {
++		printf("SWEET BT: map failed\n");
++		goto out;
++	}
++	printf("SWEET BT: before: pins %x %x %x %x bten53 %x/%x vote %#x cbcr %#x rcg %#x/%#x\n",
++	    bt_pin[0] ? bt_pin[0][0] : 0, bt_pin[1] ? bt_pin[1][0] : 0, bt_pin[2] ? bt_pin[2][0] : 0,
++	    bt_pin[3] ? bt_pin[3][0] : 0, bt_pin[5] ? bt_pin[5][0] : 0, bt_pin[5] ? bt_pin[5][1] : 0,
++	    rd(bt_gcc, BT_GCC_VOTE), rd(bt_gcc, BT_CBCR), rd(bt_gcc, BT_RCG), rd(bt_gcc, BT_RCG + 4));
++	wr(bt_gcc, BT_GCC_VOTE, rd(bt_gcc, BT_GCC_VOTE) | 0x10fu);
++	int mhz = arg("btmhz", 7);
++	bool rok = mhz == 19 ? bt_rate(0, 1, 0, 0) : bt_rate(6, 1, 384, 15625);     /* XO / GPLL0_EVEN*384/15625 */
++	uint32_t fclk = mhz == 19 ? 19200000u : 7372800u;
++	delay(100);
++	uint32_t fw = rd(bt_se, GENI_FW_REVISION_RO);
++	printf("SWEET BT: clk %s cbcr %#x | se fw %#x (proto %u, 2 = UART) status %#x ifdis %#x hw %#x/%#x ios %#x\n",
++	    rok ? "ok" : "RCG STUCK", rd(bt_gcc, BT_CBCR), fw, (fw >> 8) & 0xffu, rd(bt_se, SE_GENI_STATUS),
++	    rd(bt_se, GENI_IF_DISABLE_RO), rd(bt_se, SE_HW_PARAM_0), rd(bt_se, SE_HW_PARAM_1), rd(bt_se, SE_GENI_IOS));
++	if (((fw >> 8) & 0xffu) != 2u) {
++		printf("SWEET BT: SE4 is not a UART, stop\n");
++		goto out;
++	}
++	bt_pins();
++
++	unsigned over = (unsigned)arg("btover", 16), baud = 115200;
++	unsigned div = (fclk + over * baud / 2) / (over * baud);
++	wr(bt_se, SE_GENI_DMA_MODE_EN, 0);
++	wr(bt_se, SE_GENI_CLK_SEL, 0);
++	wr(bt_se, GENI_SER_M_CLK_CFG, (div << 4) | 1u);
++	wr(bt_se, GENI_SER_S_CLK_CFG, (div << 4) | 1u);
++	wr(bt_se, SE_GENI_TX_PACKING_CFG0, PACK0);
++	wr(bt_se, SE_GENI_TX_PACKING_CFG1, PACK1);
++	wr(bt_se, SE_GENI_RX_PACKING_CFG0, PACK0);
++	wr(bt_se, SE_GENI_RX_PACKING_CFG1, PACK1);
++	wr(bt_se, SE_UART_TX_TRANS_CFG, arg("btcts", 0) ? 0u : 2u);   /* bit1 = ignore CTS */
++	wr(bt_se, SE_UART_TX_WORD_LEN, 8);
++	wr(bt_se, SE_UART_RX_WORD_LEN, 8);
++	wr(bt_se, SE_UART_TX_STOP_BIT_LEN, 0);
++	wr(bt_se, SE_UART_TX_PARITY_CFG, 0);
++	wr(bt_se, SE_UART_RX_PARITY_CFG, 0);
++	wr(bt_se, SE_UART_RX_TRANS_CFG, 0);
++	wr(bt_se, SE_UART_RX_STALE_CNT, 10 * 16);
++	wr(bt_se, SE_UART_MANUAL_RFR, 1u << 31);                     /* manual RFR, "ready": controller may send */
++	wr(bt_se, SE_GENI_TX_WATERMARK, 0);
++	wr(bt_se, SE_GENI_RX_WATERMARK, 4);
++	wr(bt_se, SE_GENI_RX_RFR_WATERMARK, 12);
++	wr(bt_se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	wr(bt_se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++	wr(bt_se, SE_GENI_S_CMD0, UART_START_READ << 27);
++	printf("SWEET BT: uart 115200 div %u over %u fclk %u, status %#x\n", div, over, fclk, rd(bt_se, SE_GENI_STATUS));
++
++	(void)bt_rx("open", 500);
++	static const uint8_t ver[] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };         /* QCA EDL_PATCH_VER_REQ */
++	bt_tx(ver, sizeof(ver));
++	(void)bt_rx("EDL_PATCH_VER", 1500);
++	static const uint8_t rst[] = { 0x01, 0x03, 0x0c, 0x00 };               /* HCI_Reset */
++	bt_tx(rst, sizeof(rst));
++	(void)bt_rx("HCI_Reset", 1500);
++	static const uint8_t lver[] = { 0x01, 0x01, 0x10, 0x00 };              /* HCI_Read_Local_Version */
++	bt_tx(lver, sizeof(lver));
++	(void)bt_rx("Read_Local_Version", 1500);
++	printf("SWEET BT: done, s_status %#x geni %#x ios %#x\n", rd(bt_se, SE_GENI_S_IRQ_STATUS), rd(bt_se, SE_GENI_STATUS),
++	    rd(bt_se, SE_GENI_IOS));
++out:
++	thread_terminate(current_thread());
++}
++
++void
++sweet_bt_init(void)
++{
++	if (arg("sweetbt", 0) == 0) {
++		return;
++	}
++	thread_t th;
++	if (kernel_thread_start(bt_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++#else
++void sweet_bt_init(void);
++void
++sweet_bt_init(void)
++{
++}
++#endif
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 index 94c7552..7177870 100644
 --- a/bsd/dev/sweet_cpufreq.c
@@ -4011,7 +4314,7 @@ index 370d18b..2dfdba4 100644
  		thread_deallocate(thread);
  	} else {
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index 143db60..d2a9905 100644
+index 143db60..c104f56 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
 @@ -39,6 +39,7 @@
@@ -4022,7 +4325,15 @@ index 143db60..d2a9905 100644
  
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
-@@ -76,6 +77,7 @@ extern void sweet_usb_probe(void);
+@@ -52,6 +53,7 @@ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
++extern void sweet_bt_init(void);
+ extern void sweet_usb_probe(void);
+ 
+ #define REG_CAP         0x00
+@@ -76,6 +78,7 @@ extern void sweet_usb_probe(void);
  #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
  #define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
  #define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
@@ -4030,7 +4341,7 @@ index 143db60..d2a9905 100644
  
  struct utrd {
  	uint32_t dw0, dw1, dw2, dw3;
-@@ -105,6 +107,7 @@ static struct {
+@@ -105,6 +108,7 @@ static struct {
  	uint8_t lun;
  	uint8_t tag;
  	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
@@ -4038,7 +4349,7 @@ index 143db60..d2a9905 100644
  	uint32_t secsize;                       /* logical sector size for the BSD layer */
  	bool writable;                          /* boot-arg ufsrw=1 */
  	bool cache;                             /* boot-arg ufscache=1 */
-@@ -114,6 +117,25 @@ static struct {
+@@ -114,6 +118,25 @@ static struct {
  	bool ready;
  } su;
  
@@ -4064,7 +4375,7 @@ index 143db60..d2a9905 100644
  static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
  static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
  
-@@ -206,7 +228,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+@@ -206,7 +229,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  
  	ufs_wr(REG_UTRLDBR, 1);
  	uint64_t deadline;
@@ -4073,7 +4384,7 @@ index 143db60..d2a9905 100644
  	deadline += mach_absolute_time();
  	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
  	    !ml_at_interrupt_context() && get_preemption_level() == 0;
-@@ -249,8 +271,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+@@ -249,8 +272,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  
  	uint32_t ocs = utrd->dw2 & 0xff;
  	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
@@ -4088,7 +4399,7 @@ index 143db60..d2a9905 100644
  		return EIO;
  	}
  	return 0;
-@@ -271,6 +297,88 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -271,6 +298,88 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
  	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
  }
  
@@ -4177,7 +4488,7 @@ index 143db60..d2a9905 100644
  /*
   * topaz: on 2026-10-19 the LUN0 GPT (super, userdata, esp, win, ...) was found
   * destroyed after iOS sessions. Remember both GPT copies and fence them off;
-@@ -290,7 +398,7 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+@@ -290,7 +399,7 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
  	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
  	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
  	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX ||
@@ -4186,7 +4497,7 @@ index 143db60..d2a9905 100644
  		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
  		return EPERM;
  	}
-@@ -528,7 +636,7 @@ sweet_ufs_strategy(buf_t bp)
+@@ -528,7 +637,7 @@ sweet_ufs_strategy(buf_t bp)
  	caddr_t vaddr = NULL;
  	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
  	uint32_t count = buf_count(bp);
@@ -4195,7 +4506,7 @@ index 143db60..d2a9905 100644
  
  	bool rd = buf_flags(bp) & B_READ;
  
-@@ -555,21 +663,26 @@ sweet_ufs_strategy(buf_t bp)
+@@ -555,21 +664,26 @@ sweet_ufs_strategy(buf_t bp)
  		uint64_t lba = pos / UFS_BLOCK;
  		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
  		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
@@ -4225,7 +4536,7 @@ index 143db60..d2a9905 100644
  			}
  		}
  		if (error) {
-@@ -612,7 +725,7 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+@@ -612,7 +726,7 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  		*f = UFS_BLOCK;
  		return 0;
  	case DKIOCGETBLOCKCOUNT:
@@ -4234,7 +4545,7 @@ index 143db60..d2a9905 100644
  		return 0;
  	case DKIOCISWRITABLE:
  		*f = su.writable;
-@@ -657,7 +770,7 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+@@ -657,7 +771,7 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
  static int
  sweet_ufs_psize(__unused dev_t dev)
  {
@@ -4243,7 +4554,7 @@ index 143db60..d2a9905 100644
  }
  
  static int
-@@ -736,6 +849,30 @@ sweet_gpt_watch(__unused void *arg, __unused wait_result_t wr)
+@@ -736,6 +850,30 @@ sweet_gpt_watch(__unused void *arg, __unused wait_result_t wr)
  	}
  }
  
@@ -4274,7 +4585,7 @@ index 143db60..d2a9905 100644
  static int
  sweet_ufs_init(void)
  {
-@@ -782,9 +919,28 @@ sweet_ufs_init(void)
+@@ -782,9 +920,28 @@ sweet_ufs_init(void)
  		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
  		}
  	}
@@ -4303,7 +4614,7 @@ index 143db60..d2a9905 100644
  	lck_mtx_unlock(&sweet_ufs_lock);
  	if (error) {
  		return error;
-@@ -805,7 +961,7 @@ sweet_ufs_init(void)
+@@ -805,7 +962,7 @@ sweet_ufs_init(void)
  	su.writable = (rw != 0);
  	su.ready = true;
  	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
@@ -4312,7 +4623,7 @@ index 143db60..d2a9905 100644
  	    su.writable ? "read-write" : "read-only", su.dma_pa);
  	sweet_log_start();
  	sweet_sample_start();
-@@ -821,6 +977,20 @@ sweet_ufs_init(void)
+@@ -821,6 +978,21 @@ sweet_ufs_init(void)
  	 */
  	int hw = 0;
  	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
@@ -4322,6 +4633,7 @@ index 143db60..d2a9905 100644
 +	printf("SWEET UFS: volcano, USB skipped, touch FT3681, keys PMK8550/PMXR2230\n");
 +	sweet_touch_init();
 +	sweet_keys_init();      /* fix71: volcano SPMI v7 + TLMM71 */
++	sweet_bt_init();        /* WCN6750 HCI over QUP1 SE4 UART (sweetbt=1) */
 +	if (PE_parse_boot_argn("sweetpanic", &sweet_panic_secs, sizeof(sweet_panic_secs)) && sweet_panic_secs) {
 +		thread_t pt;
 +		if (kernel_thread_start(sweet_panic_timer, NULL, &pt) == KERN_SUCCESS) {
@@ -4333,7 +4645,7 @@ index 143db60..d2a9905 100644
  	sweet_touch_init();
  	sweet_keys_init();
  	if (hw == 1) {
-@@ -828,6 +998,7 @@ sweet_ufs_init(void)
+@@ -828,6 +1000,7 @@ sweet_ufs_init(void)
  	} else {
  		printf("SWEET UFS: USB skipped (topaz, sweethw=0)\n");
  	}
@@ -4341,7 +4653,7 @@ index 143db60..d2a9905 100644
  	return 0;
  }
  
-@@ -961,7 +1132,7 @@ sweet_log_start(void)
+@@ -961,7 +1134,7 @@ sweet_log_start(void)
  	thread_t thread;
  
  	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
@@ -4350,7 +4662,7 @@ index 143db60..d2a9905 100644
  		return;
  	}
  	PE_parse_boot_argn("ufslogsecs", &sweet_log_secs, sizeof(sweet_log_secs));
-@@ -973,6 +1144,207 @@ sweet_log_start(void)
+@@ -973,6 +1146,207 @@ sweet_log_start(void)
  	}
  }
  
