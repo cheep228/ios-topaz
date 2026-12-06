@@ -5893,7 +5893,7 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..b296a0a 100644
+index 6bfe1a2..42be419 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
 @@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
@@ -6212,7 +6212,7 @@ index 6bfe1a2..b296a0a 100644
  
  /* APM_CMD_SHARED_MEM_MAP_REGIONS, raw (no apm_cmd_header); msw 1 = the SMMU SID offset */
  static bool
-@@ -1564,39 +1657,283 @@ sg_cmd(uint32_t opcode)
+@@ -1564,39 +1657,374 @@ sg_cmd(uint32_t opcode)
  static bool
  graph_open(uint64_t ring_pa, uint32_t ring_bytes, uint64_t pos_pa)
  {
@@ -6478,6 +6478,97 @@ index 6bfe1a2..b296a0a 100644
 +	return true;
 +}
 +
++
++/* ---------------------------------------------------------------- volcano mic M1 (boot-arg sweetmic=1) */
++
++/*
++ * WCD9378 TX slave on the VA SoundWire master (io 0x33b0000, enum 0x1170223). Power: ldob7 (vdd io/rxtx),
++ * ldob8 (vdd buck), ldoc1 (mic bias). Reset TLMM gpio162 active low. Pins: LPI gpio0 clk, 1/2/14 data, func1.
++ * M1 only powers, clocks and enumerates; the golden Android dump (port/audio/micdump) drives the next steps.
++ */
++#define VL_PA       0x03200000ull
++#define VL_SIZE     0x00260000u
++#define VTX_MACRO   0x03220000u
++#define VVA_SWR     0x033B0000u
++#define VVA_MACRO   0x033F0000u
++#define VLPI_TLMM   0x03440000u
++
++static volatile uint8_t *vl;
++
++static void
++vlw(uint32_t pa, uint32_t v)
++{
++	mb();
++	*(volatile uint32_t *)(vl + (pa - VL_PA)) = v;
++	mb();
++}
++
++static uint32_t
++vlr(uint32_t pa)
++{
++	uint32_t v = *(volatile uint32_t *)(vl + (pa - VL_PA));
++	mb();
++	return v;
++}
++
++static void
++vswr_init(uint32_t m)
++{
++	vlw(m + 0x008, 1); vlw(m + 0x008, 1); vlw(m + 0x1044, 1); IOSleep(2);
++	vlw(m + 0x101C, 0x2F0008); vlw(m + 0x500, 1);
++	uint32_t cfg = vlr(m + 0x1048);
++	vlw(m + 0x1048, (cfg & ~0x3E0000u) | (0x1Fu << 17));
++	vlw(m + 0x314, 3); vlw(m + 0x1044, 2);
++	vlw(m + 0x04, 2); vlw(m + 0x208, 0xFFFFFFFF); vlw(m + 0x204, 0x1FDFD); vlw(m + 0x210, 0x1FDFD);
++	vlw(m + 0x04, 3); vlw(m + 0x314, 0x80000003);
++}
++
++static void
++volc_mic_m1(void)
++{
++	uint32_t dw[9];
++	/* 1. rails: VRM +0 voltage mV, +4 enable */
++	uint32_t a[6] = { 0x40600, 0x40604, 0x40700, 0x40704, 0x41000, 0x41004 };
++	uint32_t d[6] = { 1800, 1, 1800, 1, 3000, 1 };
++	bool r = topaz_rpmh_write(a, d, 6);
++	LOG("t=%u.%03u mic: ldob7/ldob8/ldoc1 %s", T, r ? "on" : "FAILED");
++	/* 2. PRM clocks: VA core 0x307, TX core 0x30C, TX NPL 0x30D at 19.2 MHz */
++	static const uint32_t ids[3] = { 0x307, 0x30C, 0x30D };
++	for (uint32_t i = 0; i < 3; i++) {
++		dw[0] = 2; dw[1] = 0x0800102C; dw[2] = 20; dw[3] = 0; dw[4] = 1;
++		dw[5] = ids[i]; dw[6] = 19200000; dw[7] = 1; dw[8] = 0;
++		bool ok = prm(dw, 9);
++		LOG("t=%u.%03u mic: PRM clock %x %s", T, ids[i], ok ? "OK" : "refused");
++	}
++	vl = (volatile uint8_t *)ml_io_map(VL_PA, VL_SIZE);
++	if (vl == NULL) {
++		LOG("mic: LPASS map failed");
++		return;
++	}
++	/* 3. LPI pins: clk func1 no pull, data func1 keeper, 2 mA */
++	static const uint32_t pins[4] = { 0, 1, 2, 14 };
++	for (uint32_t i = 0; i < 4; i++) {
++		vlw(VLPI_TLMM + 0x1000 * pins[i], (1u << 2) | (i == 0 ? 0u : 2u));
++	}
++	/* 4. VA + TX macro MCLK, FS counter, SWR clock (lpass-cdc CLK_RST_CTRL 0x0/0x4/0x8) */
++	vlw(VVA_MACRO, 1); vlw(VVA_MACRO + 4, 3); vlw(VVA_MACRO + 4, 1);
++	vlw(VVA_MACRO + 8, 2); vlw(VVA_MACRO + 8, 3); vlw(VVA_MACRO + 8, 1);
++	vlw(VTX_MACRO, 1); vlw(VTX_MACRO + 4, 3); vlw(VTX_MACRO + 4, 1);
++	vlw(VTX_MACRO + 8, 2); vlw(VTX_MACRO + 8, 3); vlw(VTX_MACRO + 8, 1);
++	LOG("t=%u.%03u mic: va clk %x %x %x tx clk %x %x %x, swr version %08x", T, vlr(VVA_MACRO), vlr(VVA_MACRO + 4),
++	    vlr(VVA_MACRO + 8), vlr(VTX_MACRO), vlr(VTX_MACRO + 4), vlr(VTX_MACRO + 8), vlr(VVA_SWR));
++	/* 5. WCD9378 in reset while the master starts, then out */
++	vtlmm_cfg(162, 0x200 | (7u << 6), 0);
++	vswr_init(VVA_SWR);
++	IOSleep(20);
++	vtlmm_cfg(162, 0x200 | (7u << 6), 1);
++	for (int i = 0; i < 6; i++) {
++		IOSleep(100);
++		LOG("t=%u.%03u mic: va swr slaves %08x irq %08x status %08x ids %08x %08x", T, vlr(VVA_SWR + 0x1090),
++		    vlr(VVA_SWR + 0x200), vlr(VVA_SWR + 0x1094), vlr(VVA_SWR + 0x530), vlr(VVA_SWR + 0x538));
++	}
++}
++
 +/* fix167: PRI MI2S bit clock 3.072 MHz from PRM, again before every graph start */
 +static bool
 +volc_clk(void)
@@ -6504,7 +6595,7 @@ index 6bfe1a2..b296a0a 100644
  
  	if (ring == NULL || pos == NULL) {
  		LOG("tone: no pool memory");
-@@ -1604,33 +1941,66 @@ tone_test(unsigned seconds)
+@@ -1604,33 +2032,66 @@ tone_test(unsigned seconds)
  	}
  	for (uint32_t f = 0; f < frames; f++) {
  		uint32_t k = f % 48, a = k % 24;
@@ -6585,7 +6676,7 @@ index 6bfe1a2..b296a0a 100644
  	(void)sg_cmd(APM_GRAPH_STOP);
  	(void)sg_cmd(APM_GRAPH_CLOSE);
  	LOG("t=%u.%03u tone: stopped", T);
-@@ -1654,6 +2024,8 @@ static uint8_t *ring;
+@@ -1654,6 +2115,8 @@ static uint8_t *ring;
  static volatile uint32_t *pos_buf;
  static uint64_t ring_pa, pos_pa;
  static bool stream_ready, stream_ran;
@@ -6594,7 +6685,7 @@ index 6bfe1a2..b296a0a 100644
  static volatile bool playing;
  static volatile uint32_t write_off;
  static volatile uint64_t last_write;            /* mach_absolute_time() */
-@@ -1665,20 +2037,35 @@ static bool stream_wake_flag;
+@@ -1665,20 +2128,35 @@ static bool stream_wake_flag;
  static bool
  stream_open(void)
  {
@@ -6632,7 +6723,7 @@ index 6bfe1a2..b296a0a 100644
  	int db = vol_muted ? -84 : vol_db - (int)(vol_below / 8);
  	if (db < -84) {
  		db = -84;
-@@ -1693,11 +2080,22 @@ stream_start(void)
+@@ -1693,11 +2171,22 @@ stream_start(void)
  	if (stream_ran) {
  		(void)sg_cmd(APM_GRAPH_PREPARE);
  	}
@@ -6655,7 +6746,7 @@ index 6bfe1a2..b296a0a 100644
  	if (!ports_up) {
  		ports_and_pa();
  		ports_up = true;
-@@ -1714,13 +2112,21 @@ static void
+@@ -1714,13 +2203,21 @@ static void
  stream_stop(void)
  {
  	playing = false;
@@ -6678,7 +6769,7 @@ index 6bfe1a2..b296a0a 100644
  	LOG("t=%u.%03u stream: stopped (%llu frames in, %llu dropped, %llu underruns)", T, frames_in, frames_dropped,
  	    underruns);
  }
-@@ -1753,32 +2159,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
+@@ -1753,32 +2250,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
  		return 0;
  	}
  	IOLockLock(stream_lock);
@@ -6738,7 +6829,7 @@ index 6bfe1a2..b296a0a 100644
  	last_write = mach_absolute_time();
  	IOLockUnlock(stream_lock);
  	if (!playing) {
-@@ -1801,6 +2219,39 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
+@@ -1801,6 +2310,39 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
  #include <sys/uio.h>
  #include <sys/ioccom.h>
  #include <miscfs/devfs/devfs.h>
@@ -6778,7 +6869,7 @@ index 6bfe1a2..b296a0a 100644
  
  struct topaz_audio_volume_arg { uint32_t below, muted; };
  #define TOPAZ_AUDIO_SET_VOLUME  _IOW('r', 1, struct topaz_audio_volume_arg)
-@@ -1856,10 +2307,17 @@ topaz_audio_dev_alias(int major __unused)
+@@ -1856,10 +2398,17 @@ topaz_audio_dev_alias(int major __unused)
  {
  }
  
@@ -6796,7 +6887,7 @@ index 6bfe1a2..b296a0a 100644
  	if (major < 0) {
  		LOG("/dev/topaz-audio: no major");
  		return;
-@@ -1884,6 +2342,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1884,6 +2433,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("no SoC mappings (see TopazModem)");
  		goto out;
  	}
@@ -6822,7 +6913,7 @@ index 6bfe1a2..b296a0a 100644
  	part = topaz_smem_partition(0, ADSP_PID);
  	LOG("apps<->adsp SMEM partition %p", part);
  	if (part == NULL) {
-@@ -1900,13 +2377,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1900,13 +2468,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	*stop_entry = 0;
@@ -6840,7 +6931,7 @@ index 6bfe1a2..b296a0a 100644
  	if ((st & 3) != 2) {
  		LOG("ADSP did not report READY (slave-kernel %08x)", st);
  		crash_reason();
-@@ -1916,13 +2396,27 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1916,13 +2487,31 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	glink_register(QCHAN, qrtr_rx);
@@ -6858,6 +6949,10 @@ index 6bfe1a2..b296a0a 100644
 +			codec_tried = true;
 +			gvar = 0;
 +			if (volc_speaker_bringup()) {
++				uint32_t mic = 0;
++				if (PE_parse_boot_argn("sweetmic", &mic, sizeof(mic)) && mic != 0) {
++					volc_mic_m1();
++				}
 +				if (PE_parse_boot_argn("adsp_tone", &tone, sizeof(tone)) && tone != 0) {
 +					gvar = 0;
 +					tone_test(MIN(tone, 10u));
@@ -6871,7 +6966,7 @@ index 6bfe1a2..b296a0a 100644
  			uint32_t tone = 0;
  			codec_tried = true;
  			(void)PE_parse_boot_argn("adsp_vol", &vol_db, sizeof(vol_db));
-@@ -1940,7 +2434,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1940,7 +2529,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  			crash_reason();
  			break;
  		}
@@ -6885,7 +6980,7 @@ index 6bfe1a2..b296a0a 100644
  			last_status = ms();
  			LOG("t=%u.%03u status: slave-kernel %08x, qrtr node %x hello %u, %u services, %u lookups, pd-mapper %u, "
  			    "SPF %d", T, *adsp_state, q_node, q_hello_rx, q_services, q_lookups, q_pdreqs, (int)spf_state);
-@@ -1970,6 +2469,11 @@ topaz_audio_init(void)
+@@ -1970,6 +2564,11 @@ topaz_audio_init(void)
  		return;
  	}
  	started = true;
