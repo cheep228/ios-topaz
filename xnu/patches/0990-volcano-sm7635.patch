@@ -5893,14 +5893,15 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..42be419 100644
+index 6bfe1a2..1422358 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
-@@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
+@@ -33,11 +33,30 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
  extern "C" void    *topaz_pool_alloc(uint64_t size, uint64_t *pa);
  extern "C" int64_t  topaz_part_fw_size(const char *path);
  extern "C" bool     topaz_part_fw_read(const char *path, uint64_t off, void *dst, uint64_t n);
 +extern "C" __attribute__((weak)) bool topaz_is_volcano(void);
++extern "C" __attribute__((weak)) int topaz_wpss_state(void);
 +extern "C" void     topaz_ipcc_kick(uint32_t client, uint32_t signal);
 +extern "C" bool     topaz_qmp_send(const char *msg);
 +extern "C" bool     topaz_rpmh_write(const uint32_t *a, const uint32_t *d, uint32_t n);
@@ -5928,7 +5929,7 @@ index 6bfe1a2..42be419 100644
  #define ITEM_SMP2P_OUT      429                 /* apps -> adsp (DT qcom,smem = <443 429>: in, out) */
  #define ITEM_SMP2P_IN       443                 /* adsp -> apps */
  #define ITEM_ADSP_CRASH     423
-@@ -75,6 +93,16 @@ struct smp2p_entry { char name[16]; uint32_t value; } __attribute__((packed));
+@@ -75,6 +94,16 @@ struct smp2p_entry { char name[16]; uint32_t value; } __attribute__((packed));
  
  static inline void mb(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
  
@@ -5945,7 +5946,7 @@ index 6bfe1a2..42be419 100644
  static uint64_t t0;
  static unsigned
  ms(void)
-@@ -143,7 +171,7 @@ smp2p_out_init(void)
+@@ -143,7 +172,7 @@ smp2p_out_init(void)
  	}
  	stop_entry = smp2p_add(sp_out, "master-kernel", 0);    /* bit0 = stop request */
  	smp2p_add(sp_out, "sleepstate", 1);                    /* bit0 = apps awake */
@@ -5954,7 +5955,7 @@ index 6bfe1a2..42be419 100644
  	return stop_entry != NULL;
  }
  
-@@ -171,10 +199,26 @@ phdr_loadable(const struct elf32_phdr *p)
+@@ -171,10 +200,26 @@ phdr_loadable(const struct elf32_phdr *p)
  	return p->p_type == PT_LOAD && p->p_memsz != 0 && (p->p_flags & MDT_TYPE_MASK) != MDT_TYPE_HASH;
  }
  
@@ -5983,7 +5984,7 @@ index 6bfe1a2..42be419 100644
  	uint8_t *mdt = NULL, *meta;
  	uint64_t meta_pa = 0, st, res = 0;
  	uint32_t min_addr = 0xFFFFFFFFu, max_addr = 0, hash_idx = 0xFFFFFFFFu;
-@@ -182,15 +226,15 @@ adsp_load(void)
+@@ -182,15 +227,15 @@ adsp_load(void)
  	char name[32];
  
  	if (mdt_size <= 0 || mdt_size > 0x100000 || (mdt = (uint8_t *)IOMalloc((vm_size_t)mdt_size)) == NULL ||
@@ -6002,7 +6003,7 @@ index 6bfe1a2..42be419 100644
  			goto out;
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
-@@ -205,10 +249,13 @@ adsp_load(void)
+@@ -205,10 +250,13 @@ adsp_load(void)
  			min_addr = MIN(min_addr, ph[i].p_paddr);
  			max_addr = MAX(max_addr, ph[i].p_paddr + ph[i].p_memsz);
  		}
@@ -6020,7 +6021,7 @@ index 6bfe1a2..42be419 100644
  			goto out;
  		}
  
-@@ -224,7 +271,7 @@ adsp_load(void)
+@@ -224,7 +272,7 @@ adsp_load(void)
  		if (ph[hash_idx].p_offset + ph[hash_idx].p_filesz <= (uint64_t)mdt_size) {
  			memcpy(meta + hsz, mdt + ph[hash_idx].p_offset, ph[hash_idx].p_filesz);
  		} else {
@@ -6029,7 +6030,7 @@ index 6bfe1a2..42be419 100644
  			if (topaz_part_fw_size(name) != (int64_t)ph[hash_idx].p_filesz ||
  			    !topaz_part_fw_read(name, 0, meta + hsz, ph[hash_idx].p_filesz)) {
  				LOG("%s: hash segment not readable", name);
-@@ -233,19 +280,19 @@ adsp_load(void)
+@@ -233,19 +281,19 @@ adsp_load(void)
  		}
  		mb();
  
@@ -6052,7 +6053,7 @@ index 6bfe1a2..42be419 100644
  		IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
  		OSSafeReleaseNULL(md);
  		if (map == NULL) {
-@@ -260,7 +307,7 @@ adsp_load(void)
+@@ -260,7 +308,7 @@ adsp_load(void)
  			}
  			uint8_t *dst = carve + (ph[i].p_paddr - min_addr);
  			if (ph[i].p_filesz != 0) {
@@ -6061,7 +6062,7 @@ index 6bfe1a2..42be419 100644
  				if (topaz_part_fw_size(name) != (int64_t)ph[i].p_filesz || !topaz_part_fw_read(name, 0, dst, ph[i].p_filesz)) {
  					LOG("%s: not readable (%lld of %u bytes)", name, topaz_part_fw_size(name), ph[i].p_filesz);
  					loaded = false;
-@@ -276,17 +323,19 @@ adsp_load(void)
+@@ -276,17 +324,19 @@ adsp_load(void)
  		if (!loaded) {
  			goto shutdown;
  		}
@@ -6086,7 +6087,7 @@ index 6bfe1a2..42be419 100644
  	LOG("PAS shutdown after failure: ret=%llx res=%llx", st, res);
  out:
  	if (mdt != NULL) {
-@@ -295,6 +344,42 @@ out:
+@@ -295,6 +345,42 @@ out:
  	return ok;
  }
  
@@ -6129,7 +6130,7 @@ index 6bfe1a2..42be419 100644
  /* Wait for "slave-kernel" READY (bit 1) or FATAL (bit 0) in the ADSP's item 443. */
  static uint32_t
  wait_ready(unsigned limit_ms)
-@@ -314,7 +399,7 @@ wait_ready(unsigned limit_ms)
+@@ -314,7 +400,7 @@ wait_ready(unsigned limit_ms)
  		if (!negotiated && sp_in->version == sp_out->version) {
  			sp_out->features[0] &= sp_in->features[0];
  			negotiated = true;
@@ -6138,7 +6139,7 @@ index 6bfe1a2..42be419 100644
  		}
  		if (adsp_state == NULL) {
  			adsp_state = smp2p_find(sp_in, "slave-kernel");
-@@ -458,7 +543,7 @@ tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
+@@ -458,7 +544,7 @@ tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
  	mb();
  	g_desc[1] = head;
  	mb();
@@ -6147,7 +6148,7 @@ index 6bfe1a2..42be419 100644
  	g_tx_msgs++;
  	return true;
  }
-@@ -756,7 +841,7 @@ rx_one(void)
+@@ -756,7 +842,7 @@ rx_one(void)
  		break;
  	case CMD_READ_NOTIF:
  		rx_advance(8);
@@ -6156,7 +6157,7 @@ index 6bfe1a2..42be419 100644
  		break;
  	case CMD_TX_DATA:
  	case CMD_TX_DATA_CONT: {
-@@ -944,6 +1029,7 @@ static const struct { const char *svc, *domain; } pd_map[] = {
+@@ -944,6 +1030,7 @@ static const struct { const char *svc, *domain; } pd_map[] = {
  	{ "tms/servreg", "msm/adsp/sensor_pd" },
  	{ "tms/servreg", "msm/adsp/audio_pd" },
  	{ "avs/audio", "msm/adsp/audio_pd" },
@@ -6164,7 +6165,7 @@ index 6bfe1a2..42be419 100644
  };
  
  static const uint8_t *
-@@ -995,7 +1081,7 @@ pdm_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *
+@@ -995,7 +1082,7 @@ pdm_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *
  	}
  	n = qm_tlv(m, n, 2, r, 4);
  	if (msg == 0x21) {                          /* GET_DOMAIN_LIST */
@@ -6173,7 +6174,7 @@ index 6bfe1a2..42be419 100644
  			if (strcmp(pd_map[i].svc, name) != 0) {
  				continue;
  			}
-@@ -1213,6 +1299,11 @@ gpr_poll(void)
+@@ -1213,6 +1300,11 @@ gpr_poll(void)
  extern "C" bool topaz_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
  extern "C" bool topaz_smmu_identity(uint32_t sid, uint32_t mask, const char *name);
  extern "C" int  sweet_i2c1_init(void);
@@ -6185,7 +6186,7 @@ index 6bfe1a2..42be419 100644
  extern "C" int  sweet_i2c1_write(uint8_t addr, uint8_t reg, uint8_t val);
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  
-@@ -1242,7 +1333,7 @@ gpr_reply(const struct gpr_hdr *h, const uint8_t *data, uint32_t len)
+@@ -1242,7 +1334,7 @@ gpr_reply(const struct gpr_hdr *h, const uint8_t *data, uint32_t len)
  static bool
  gpr_call(uint32_t dst, uint32_t src, uint32_t opcode, bool apm_hdr, const uint32_t *dw, uint32_t n, unsigned timeout_ms)
  {
@@ -6194,7 +6195,7 @@ index 6bfe1a2..42be419 100644
  
  	if (n + 10 > sizeof(pkt) / 4) {
  		return false;
-@@ -1284,7 +1375,8 @@ apm(uint32_t opcode, bool apm_hdr, const uint32_t *dw, uint32_t n)
+@@ -1284,7 +1376,8 @@ apm(uint32_t opcode, bool apm_hdr, const uint32_t *dw, uint32_t n)
  		return false;
  	}
  	if (call_op == GPR_BASIC_RSP_RESULT && call_words >= 2 && call_rsp[1] != 0) {
@@ -6204,7 +6205,7 @@ index 6bfe1a2..42be419 100644
  		return false;
  	}
  	return true;
-@@ -1533,6 +1625,7 @@ amp_on(bool on)
+@@ -1533,6 +1626,7 @@ amp_on(bool on)
  #define APM_RSP_MEM_MAP     0x02001001u
  
  static uint32_t ring_map, pos_map;
@@ -6212,7 +6213,7 @@ index 6bfe1a2..42be419 100644
  
  /* APM_CMD_SHARED_MEM_MAP_REGIONS, raw (no apm_cmd_header); msw 1 = the SMMU SID offset */
  static bool
-@@ -1564,39 +1657,374 @@ sg_cmd(uint32_t opcode)
+@@ -1564,39 +1658,374 @@ sg_cmd(uint32_t opcode)
  static bool
  graph_open(uint64_t ring_pa, uint32_t ring_bytes, uint64_t pos_pa)
  {
@@ -6595,7 +6596,7 @@ index 6bfe1a2..42be419 100644
  
  	if (ring == NULL || pos == NULL) {
  		LOG("tone: no pool memory");
-@@ -1604,33 +2032,66 @@ tone_test(unsigned seconds)
+@@ -1604,33 +2033,66 @@ tone_test(unsigned seconds)
  	}
  	for (uint32_t f = 0; f < frames; f++) {
  		uint32_t k = f % 48, a = k % 24;
@@ -6676,7 +6677,7 @@ index 6bfe1a2..42be419 100644
  	(void)sg_cmd(APM_GRAPH_STOP);
  	(void)sg_cmd(APM_GRAPH_CLOSE);
  	LOG("t=%u.%03u tone: stopped", T);
-@@ -1654,6 +2115,8 @@ static uint8_t *ring;
+@@ -1654,6 +2116,8 @@ static uint8_t *ring;
  static volatile uint32_t *pos_buf;
  static uint64_t ring_pa, pos_pa;
  static bool stream_ready, stream_ran;
@@ -6685,7 +6686,7 @@ index 6bfe1a2..42be419 100644
  static volatile bool playing;
  static volatile uint32_t write_off;
  static volatile uint64_t last_write;            /* mach_absolute_time() */
-@@ -1665,20 +2128,35 @@ static bool stream_wake_flag;
+@@ -1665,20 +2129,35 @@ static bool stream_wake_flag;
  static bool
  stream_open(void)
  {
@@ -6723,7 +6724,7 @@ index 6bfe1a2..42be419 100644
  	int db = vol_muted ? -84 : vol_db - (int)(vol_below / 8);
  	if (db < -84) {
  		db = -84;
-@@ -1693,11 +2171,22 @@ stream_start(void)
+@@ -1693,11 +2172,22 @@ stream_start(void)
  	if (stream_ran) {
  		(void)sg_cmd(APM_GRAPH_PREPARE);
  	}
@@ -6746,7 +6747,7 @@ index 6bfe1a2..42be419 100644
  	if (!ports_up) {
  		ports_and_pa();
  		ports_up = true;
-@@ -1714,13 +2203,21 @@ static void
+@@ -1714,13 +2204,21 @@ static void
  stream_stop(void)
  {
  	playing = false;
@@ -6769,7 +6770,7 @@ index 6bfe1a2..42be419 100644
  	LOG("t=%u.%03u stream: stopped (%llu frames in, %llu dropped, %llu underruns)", T, frames_in, frames_dropped,
  	    underruns);
  }
-@@ -1753,32 +2250,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
+@@ -1753,32 +2251,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
  		return 0;
  	}
  	IOLockLock(stream_lock);
@@ -6829,7 +6830,7 @@ index 6bfe1a2..42be419 100644
  	last_write = mach_absolute_time();
  	IOLockUnlock(stream_lock);
  	if (!playing) {
-@@ -1801,6 +2310,39 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
+@@ -1801,6 +2311,39 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
  #include <sys/uio.h>
  #include <sys/ioccom.h>
  #include <miscfs/devfs/devfs.h>
@@ -6869,7 +6870,7 @@ index 6bfe1a2..42be419 100644
  
  struct topaz_audio_volume_arg { uint32_t below, muted; };
  #define TOPAZ_AUDIO_SET_VOLUME  _IOW('r', 1, struct topaz_audio_volume_arg)
-@@ -1856,10 +2398,17 @@ topaz_audio_dev_alias(int major __unused)
+@@ -1856,10 +2399,17 @@ topaz_audio_dev_alias(int major __unused)
  {
  }
  
@@ -6887,7 +6888,7 @@ index 6bfe1a2..42be419 100644
  	if (major < 0) {
  		LOG("/dev/topaz-audio: no major");
  		return;
-@@ -1884,6 +2433,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1884,6 +2434,38 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("no SoC mappings (see TopazModem)");
  		goto out;
  	}
@@ -6910,10 +6911,23 @@ index 6bfe1a2..42be419 100644
 +			LOG("@@C@@ i2c7 %d wl35 %d %02x%02x%02x%02x wl61 %d %02x%02x%02x%02x", e7, f35, w35[0], w35[1], w35[2], w35[3], f61, w61[0], w61[1], w61[2], w61[3]);
 +		}
 +	}
++	if (volc && topaz_wpss_state != NULL) {
++		/* fix160: let WPSS (Wi-Fi) boot first; ADSP PAS in parallel stalls it before its own PAS */
++		uint32_t wmax = 30;
++		(void)PE_parse_boot_argn("adsp_wait", &wmax, sizeof(wmax));
++		unsigned w = 0;
++		while (topaz_wpss_state() == 0 && w < wmax * 10) {
++			IOSleep(100);
++			w++;
++		}
++		for (int i = 0; i < 3; i++) {
++			LOG("fix160: waited %u ms for WPSS (state %d)", w * 100, topaz_wpss_state());
++		}
++	}
  	part = topaz_smem_partition(0, ADSP_PID);
  	LOG("apps<->adsp SMEM partition %p", part);
  	if (part == NULL) {
-@@ -1900,13 +2468,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1900,13 +2482,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	*stop_entry = 0;
@@ -6931,7 +6945,7 @@ index 6bfe1a2..42be419 100644
  	if ((st & 3) != 2) {
  		LOG("ADSP did not report READY (slave-kernel %08x)", st);
  		crash_reason();
-@@ -1916,13 +2487,31 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1916,13 +2501,31 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	glink_register(QCHAN, qrtr_rx);
@@ -6966,7 +6980,7 @@ index 6bfe1a2..42be419 100644
  			uint32_t tone = 0;
  			codec_tried = true;
  			(void)PE_parse_boot_argn("adsp_vol", &vol_db, sizeof(vol_db));
-@@ -1940,7 +2529,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1940,7 +2543,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  			crash_reason();
  			break;
  		}
@@ -6980,7 +6994,7 @@ index 6bfe1a2..42be419 100644
  			last_status = ms();
  			LOG("t=%u.%03u status: slave-kernel %08x, qrtr node %x hello %u, %u services, %u lookups, pd-mapper %u, "
  			    "SPF %d", T, *adsp_state, q_node, q_hello_rx, q_services, q_lookups, q_pdreqs, (int)spf_state);
-@@ -1970,6 +2564,11 @@ topaz_audio_init(void)
+@@ -1970,6 +2578,11 @@ topaz_audio_init(void)
  		return;
  	}
  	started = true;
@@ -6993,7 +7007,7 @@ index 6bfe1a2..42be419 100644
  		thread_deallocate(thread);
  	}
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 8aa0c2f..9f0aac6 100644
+index 8aa0c2f..701e778 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -20,15 +20,17 @@
@@ -7587,7 +7601,7 @@ index 8aa0c2f..9f0aac6 100644
  #define WLFW_MSA_BASE       0x51900000u         /* DTB wlan_msa_region, inside "PIL Reserved" */
  #define WLFW_MSA_SIZE       0x00100000u
  #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
-@@ -3067,10 +3407,32 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -3067,10 +3407,33 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  
  static uint32_t w_node, w_port, w_board = 0xFF, w_bdf_seg;
  static uint16_t w_txn = 1;
@@ -7595,6 +7609,7 @@ index 8aa0c2f..9f0aac6 100644
 +static volatile uint32_t *wl_out, *sw_out;
 +static void smp2p_kick(void);
  static bool w_msa_ind, w_cap_done, w_bdf_started, w_fw_ready, w_mission;
++static volatile int g_wpss_state;               /* fix160, see topaz_wpss_state */
 +static bool w_sw_sent;                          /* fix106: soc_wake REQ sent this WLFW session */
  static int w_bdf_fi = -1;
  static uint32_t w_bdf_len, w_bdf_off;
@@ -7620,7 +7635,7 @@ index 8aa0c2f..9f0aac6 100644
  
  struct wmsg { uint8_t *b; uint32_t n; };
  
-@@ -3168,13 +3530,18 @@ w_bdf_segment(void)
+@@ -3168,13 +3531,18 @@ w_bdf_segment(void)
  	t[0] = 0x13;
  	memcpy(t + 1, &tl, 2);
  	memcpy(t + 3, &dl, 2);
@@ -7640,7 +7655,7 @@ index 8aa0c2f..9f0aac6 100644
  	wm_send(&m);
  	w_bdf_off += chunk;
  	w_bdf_seg++;
-@@ -3182,6 +3549,80 @@ w_bdf_segment(void)
+@@ -3182,6 +3550,80 @@ w_bdf_segment(void)
  }
  
  /* bdwlan.bNN for board ids < 0x100, bdwlan.NNN otherwise, bdwlan.bin as fallback */
@@ -7721,7 +7736,7 @@ index 8aa0c2f..9f0aac6 100644
  static void
  w_start_bdf(void)
  {
-@@ -3190,6 +3631,32 @@ w_start_bdf(void)
+@@ -3190,6 +3632,32 @@ w_start_bdf(void)
  		return;
  	}
  	w_bdf_started = true;
@@ -7754,7 +7769,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (w_board == 0xFF) {
  		snprintf(name, sizeof(name), "image/bdwlan.bin");
  	} else if (w_board < 0x100) {
-@@ -3230,6 +3697,18 @@ static const uint32_t w_svc_ce[][3] = {
+@@ -3230,6 +3698,18 @@ static const uint32_t w_svc_ce[][3] = {
  	{ 0xFE00, 2, 0 }, { 0xFE00, 1, 2 }, { 0x300, 2, 4 }, { 0x300, 1, 1 }, { 0xFE00, 2, 5 }, { 0x301, 1, 9 },
  	{ 0x302, 1, 10 }, { 0x600, 1, 11 }, { 0, 0, 0 },
  };
@@ -7773,7 +7788,7 @@ index 8aa0c2f..9f0aac6 100644
  static const uint16_t w_shadow[12][2] = {
  	{ 0, 0x3C }, { 3, 0x3C }, { 4, 0x3C }, { 5, 0x3C }, { 7, 0x3C }, { 1, 0x40 },
  	{ 2, 0x40 }, { 7, 0x40 }, { 8, 0x40 }, { 9, 0x40 }, { 10, 0x40 }, { 11, 0x40 },
-@@ -3265,6 +3744,21 @@ w_on_cap(const uint8_t *d, uint32_t len)
+@@ -3265,6 +3745,21 @@ w_on_cap(const uint8_t *d, uint32_t len)
  		s[n] = 0;
  		LOG("wlfw: fw_build_id %s", s);
  	}
@@ -7795,7 +7810,7 @@ index 8aa0c2f..9f0aac6 100644
  }
  
  static void
-@@ -3294,6 +3788,88 @@ w_on_msa_info(const uint8_t *d, uint32_t len)
+@@ -3294,6 +3789,88 @@ w_on_msa_info(const uint8_t *d, uint32_t len)
  }
  
  static unsigned w_arrivals, w_cap_tries, w_cap_retry_ms;
@@ -7884,7 +7899,7 @@ index 8aa0c2f..9f0aac6 100644
  
  static void
  wlfw_arrive(uint32_t node, uint32_t port)
-@@ -3304,7 +3880,11 @@ wlfw_arrive(uint32_t node, uint32_t port)
+@@ -3304,7 +3881,11 @@ wlfw_arrive(uint32_t node, uint32_t port)
  	if (w_arrivals++ != 0) {
  		/* the WLAN PD restarted (new server port): start the handshake again */
  		LOG("t=%u ms: WLFW back on port %x (restart %u, last step: %s): handshake again", g_ms, port, w_arrivals - 1, w_step);
@@ -7897,7 +7912,7 @@ index 8aa0c2f..9f0aac6 100644
  		w_board = 0xFF;
  		w_cap_tries = 0;
  		w_cap_retry_ms = 0;
-@@ -3314,13 +3894,40 @@ wlfw_arrive(uint32_t node, uint32_t port)
+@@ -3314,13 +3895,40 @@ wlfw_arrive(uint32_t node, uint32_t port)
  	struct wmsg m;
  	if (wm_new(&m, WLFW_IND_REGISTER)) {
  		wm_u8(&m, 0x10, 1);                     /* fw_ready_enable */
@@ -7939,7 +7954,7 @@ index 8aa0c2f..9f0aac6 100644
  static void
  wlfw_rx(const uint8_t *d, uint32_t len)
  {
-@@ -3338,16 +3945,59 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3338,16 +3946,59 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  			w_start_bdf();
  		} else if (msg == WLFW_FW_READY_IND) {
  			w_fw_ready = true;
@@ -8002,7 +8017,7 @@ index 8aa0c2f..9f0aac6 100644
  		}
  		return;
  	}
-@@ -3364,7 +4014,35 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3364,7 +4015,35 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  		}
  		LOG("t=%u ms: wlfw: ind_register %s err %u, fw_status %llx", g_ms, ok ? "ok" : "FAILED", err, st);
  		if (wm_new(&m, WLFW_HOST_CAP)) {
@@ -8039,7 +8054,7 @@ index 8aa0c2f..9f0aac6 100644
  			wm_send(&m);
  			w_step = "host_cap sent";
  		}
-@@ -3372,6 +4050,10 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3372,6 +4051,10 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  	}
  	case WLFW_HOST_CAP:
  		LOG("wlfw: host_cap %s err %u", ok ? "ok" : "rejected (not fatal)", err);
@@ -8050,7 +8065,7 @@ index 8aa0c2f..9f0aac6 100644
  		if (wm_new(&m, WLFW_MSA_INFO)) {
  			uint64_t a = WLFW_MSA_BASE;
  			wm_tlv(&m, 0x01, &a, 8);            /* msa_addr */
-@@ -3409,19 +4091,66 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3409,19 +4092,66 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  			}
  		}
  		w_cap_done = true;
@@ -8120,7 +8135,7 @@ index 8aa0c2f..9f0aac6 100644
  				uint8_t none = 0;
  				wm_tlv(&m, 0x01, &none, 1);     /* meta_data_len = 0 */
  				wm_send(&m);
-@@ -3429,6 +4158,10 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3429,6 +4159,10 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  			}
  		}
  		break;
@@ -8131,7 +8146,7 @@ index 8aa0c2f..9f0aac6 100644
  	case WLFW_CAL_REPORT:
  		LOG("wlfw: cal_report %s err %u, waiting for FW_READY", ok ? "ok" : "FAILED", err);
  		w_step = "waiting FW_READY";
-@@ -3443,17 +4176,38 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3443,17 +4177,38 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  		}
  		break;
  	case WLFW_WLAN_MODE:
@@ -8171,7 +8186,7 @@ index 8aa0c2f..9f0aac6 100644
  	default:
  		LOG("wlfw: response %x %s err %u", msg, ok ? "ok" : "FAILED", err);
  		break;
-@@ -3471,8 +4225,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3471,8 +4226,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -8183,7 +8198,7 @@ index 8aa0c2f..9f0aac6 100644
  #define WLAN_SID            0x1A0
  #define WLAN_SID_MASK       0x1
  #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
-@@ -3501,6 +4256,8 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
+@@ -3501,6 +4257,8 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
  	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
  }
  
@@ -8192,7 +8207,7 @@ index 8aa0c2f..9f0aac6 100644
  static bool
  smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  {
-@@ -3540,15 +4297,68 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3540,15 +4298,68 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  	}
  	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
  	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
@@ -8267,7 +8282,7 @@ index 8aa0c2f..9f0aac6 100644
  	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: type 0 (translate), this bank */
  	w32(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid);   /* SMR valid last */
  	w32(s, 0x70, 0);                            /* sTLBGSYNC */
-@@ -3559,8 +4369,14 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3559,8 +4370,14 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  	smr = r32(s, 0x800 + 4 * slot);
  	s2cr = r32(s, 0xC00 + 4 * slot);
  	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
@@ -8284,7 +8299,7 @@ index 8aa0c2f..9f0aac6 100644
  	return ok;
  }
  
-@@ -3635,11 +4451,15 @@ ce_post(uint32_t c)
+@@ -3635,11 +4452,15 @@ ce_post(uint32_t c)
  	s->dst_wr = (slot + 1) & (s->dst_n - 1);
  }
  
@@ -8300,7 +8315,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (ce_up) {
  		return true;
  	}
-@@ -3653,7 +4473,7 @@ ce_start(void)
+@@ -3653,7 +4474,7 @@ ce_start(void)
  		off += ce_host_rx(c) ? RX_POST * RX_BUF_SIZE : 0;
  		off += ce_host_tx(c) ? ce_tx_slots(c) * ce_tx_sz(c) : 0;
  	}
@@ -8309,7 +8324,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (ce_regs == NULL || ce_shadow == NULL || va == NULL) {
  		LOG("ce: map/alloc failed (%llu bytes)", off);
  		return false;
-@@ -3728,6 +4548,7 @@ ce_start(void)
+@@ -3728,6 +4549,7 @@ ce_start(void)
  
  static void htc_rx(uint32_t c, const uint8_t *d, uint32_t len);
  
@@ -8317,7 +8332,7 @@ index 8aa0c2f..9f0aac6 100644
  static bool
  ce_poll(void)
  {
-@@ -3735,6 +4556,9 @@ ce_poll(void)
+@@ -3735,6 +4557,9 @@ ce_poll(void)
  	if (!ce_up) {
  		return false;
  	}
@@ -8327,7 +8342,7 @@ index 8aa0c2f..9f0aac6 100644
  	for (uint32_t c = 0; c < CE_COUNT; c++) {
  		struct ce_state *s = &ce[c];
  		if (!ce_host_rx(c)) {
-@@ -3759,9 +4583,13 @@ ce_poll(void)
+@@ -3759,9 +4584,13 @@ ce_poll(void)
  	return any;
  }
  
@@ -8341,7 +8356,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (!ce_up || c >= CE_COUNT || !ce_host_tx(c) || len > ce_tx_sz(c)) {
  		return false;
  	}
-@@ -3786,17 +4614,266 @@ ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
+@@ -3786,17 +4615,266 @@ ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
  	return true;
  }
  
@@ -8618,7 +8633,7 @@ index 8aa0c2f..9f0aac6 100644
  #define SVC_HTT_DATA        0x0300
  #define EP_MAX              8
  
-@@ -3846,7 +4923,7 @@ htc_connect(uint16_t svc)
+@@ -3846,7 +4924,7 @@ htc_connect(uint16_t svc)
  }
  
  /* WMI waits here while the endpoint has no credit */
@@ -8627,7 +8642,7 @@ index 8aa0c2f..9f0aac6 100644
  #define WMIQ_MAX 2040
  static uint8_t wmiq[WMIQ_LEN][WMIQ_MAX];
  static uint16_t wmiq_len[WMIQ_LEN];
-@@ -3864,6 +4941,7 @@ wmiq_pump(void)
+@@ -3864,6 +4942,7 @@ wmiq_pump(void)
  	}
  }
  
@@ -8635,7 +8650,7 @@ index 8aa0c2f..9f0aac6 100644
  static bool
  htc_wmi_send(const void *data, uint32_t len)
  {
-@@ -3873,6 +4951,23 @@ htc_wmi_send(const void *data, uint32_t len)
+@@ -3873,6 +4952,23 @@ htc_wmi_send(const void *data, uint32_t len)
  	if (wmiq_head == wmiq_tail && ep[wmi_eid].credits != 0) {
  		return htc_send(wmi_eid, data, len);
  	}
@@ -8659,7 +8674,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (wmiq_tail - wmiq_head >= WMIQ_LEN) {
  		LOG("htc: wmi queue full, message dropped");
  		return false;
-@@ -3885,6 +4980,17 @@ htc_wmi_send(const void *data, uint32_t len)
+@@ -3885,6 +4981,17 @@ htc_wmi_send(const void *data, uint32_t len)
  
  static void wmi_rx(const uint8_t *d, uint32_t len);
  static void htt_rx(const uint8_t *p, uint32_t len);
@@ -8677,7 +8692,7 @@ index 8aa0c2f..9f0aac6 100644
  
  static void
  htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
-@@ -3926,7 +5032,9 @@ htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
+@@ -3926,7 +5033,9 @@ htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
  			ep[0].ul = 0;
  			ep[0].dl = 2;
  			ep[0].up = true;
@@ -8688,7 +8703,7 @@ index 8aa0c2f..9f0aac6 100644
  			htc_connect(SVC_HTT_DATA);          /* ath10k_core_start: htt, then wmi */
  		} else if (msg == HTC_MSG_CONNECT_RESP && plen >= 8) {
  			uint16_t svc, max;
-@@ -4049,6 +5157,8 @@ wmi_send(uint32_t cmd, const void *tlvs, uint32_t len)
+@@ -4049,6 +5158,8 @@ wmi_send(uint32_t cmd, const void *tlvs, uint32_t len)
  }
  
  /* walk the TLVs of SERVICE_READY (ath10k_wmi_tlv_svc_rdy_parse) */
@@ -8697,7 +8712,7 @@ index 8aa0c2f..9f0aac6 100644
  static void
  wmi_svc_ready(const uint8_t *p, uint32_t len)
  {
-@@ -4066,6 +5176,7 @@ wmi_svc_ready(const uint8_t *p, uint32_t len)
+@@ -4066,6 +5177,7 @@ wmi_svc_ready(const uint8_t *p, uint32_t len)
  			memcpy(&a0, v + 4, 4);
  			memcpy(&rf, v + 4 + 24 + 8, 4);
  			LOG("wmi: fw %08x abi %08x rf_chains %u", fw, a0, rf);
@@ -8705,7 +8720,7 @@ index 8aa0c2f..9f0aac6 100644
  		} else if (tag == TAG_ARRAY_UINT32 && !wmi_seen_bmap) {
  			wmi_seen_bmap = true;
  			memcpy(wmi_svc_map, v, MIN((uint32_t)l, (uint32_t)sizeof(wmi_svc_map)));
-@@ -4109,7 +5220,7 @@ wmi_send_init(void)
+@@ -4109,7 +5221,7 @@ wmi_send_init(void)
  		wmi_chunk_len[i] = units * ((wmi_req[i].unit_size + 3) & ~3u);
  		total += (wmi_chunk_len[i] + 0xfff) & ~0xfffu;
  	}
@@ -8714,7 +8729,7 @@ index 8aa0c2f..9f0aac6 100644
  		LOG("wmi: host memory %u bytes not given", total);
  		n = 0;
  	}
-@@ -4127,7 +5238,7 @@ wmi_send_init(void)
+@@ -4127,7 +5239,7 @@ wmi_send_init(void)
  	p = put32(p, 0);
  	p = put32(p, n);
  	/* wmi_tlv_resource_config, 44 x u32, ath10k values for wcn3990 */
@@ -8723,7 +8738,7 @@ index 8aa0c2f..9f0aac6 100644
  	rc[0] = NUM_VDEVS;
  	rc[1] = NUM_PEERS;
  	if (wmi_svc(SVC_RX_FULL_REORDER)) {
-@@ -4137,8 +5248,16 @@ wmi_send_init(void)
+@@ -4137,8 +5249,16 @@ wmi_send_init(void)
  	rc[4] = 2;                                  /* peer keys */
  	rc[5] = NUM_PEERS * 2;                      /* tids */
  	rc[6] = 16;                                 /* ast skid limit */
@@ -8742,7 +8757,7 @@ index 8aa0c2f..9f0aac6 100644
  	rc[9] = 0x64; rc[10] = 0x64; rc[11] = 0x64; rc[12] = 0x28;
  	rc[13] = 1;                                 /* rx decap: native wifi */
  	rc[14] = 4;                                 /* scan max pending */
-@@ -4159,6 +5278,13 @@ wmi_send_init(void)
+@@ -4159,6 +5279,13 @@ wmi_send_init(void)
  	rc[37] = 1;
  	rc[38] = 1;
  	rc[43] = 1u << 9;                           /* MGMT_BUNDLE_TX_COMPL */
@@ -8756,7 +8771,7 @@ index 8aa0c2f..9f0aac6 100644
  	p = wmi_put_tlv(p, TAG_RESOURCE_CONFIG, sizeof(rc));
  	memcpy(p, rc, sizeof(rc));
  	p += sizeof(rc);
-@@ -4171,6 +5297,20 @@ wmi_send_init(void)
+@@ -4171,6 +5298,20 @@ wmi_send_init(void)
  		put32(c, wmi_svc(SVC_EXTEND_ADDRESS) ? (uint32_t)(wmi_chunk_pa[i] >> 32) : 0);
  		p += 20;
  	}
@@ -8777,7 +8792,7 @@ index 8aa0c2f..9f0aac6 100644
  	wmi_init_sent = wmi_send(WMI_CMD_INIT, m, (uint32_t)(p - m));
  	LOG("t=%u ms: wmi: INIT (%u chunks, %u bytes host memory) %s", g_ms, n, total, wmi_init_sent ? "sent" : "FAILED");
  }
-@@ -4189,11 +5329,13 @@ struct bss {
+@@ -4189,11 +5330,13 @@ struct bss {
  	uint8_t raw_ssid[32], raw_ssid_len; uint16_t freq, bintval, capab, ie_len; uint32_t last_ms; uint8_t ie[768];
  };
  static struct bss bss[64];
@@ -8792,7 +8807,7 @@ index 8aa0c2f..9f0aac6 100644
  static bool
  scan_send_start(void)
  {
-@@ -4206,8 +5348,14 @@ scan_send_start(void)
+@@ -4206,8 +5349,14 @@ scan_send_start(void)
  	c = put32(c, 0);                            /* vdev */
  	c = put32(c, 1);                            /* priority low */
  	c = put32(c, 0x001 | 0x002 | 0x004 | 0x008 | 0x100 | 0x010);   /* events */
@@ -8808,7 +8823,7 @@ index 8aa0c2f..9f0aac6 100644
  	c = put32(c, 50);                           /* min rest */
  	c = put32(c, 500);                          /* max rest */
  	c = put32(c, 0);
-@@ -4215,25 +5363,273 @@ scan_send_start(void)
+@@ -4215,25 +5364,273 @@ scan_send_start(void)
  	c = put32(c, 0);
  	c = put32(c, 20000);                        /* max scan time */
  	c = put32(c, 5);                            /* probe delay */
@@ -9089,7 +9104,7 @@ index 8aa0c2f..9f0aac6 100644
  static void
  scan_start(void)
  {
-@@ -4244,12 +5640,22 @@ scan_start(void)
+@@ -4244,12 +5641,22 @@ scan_start(void)
  		return;
  	}
  	scan_started = true;
@@ -9114,7 +9129,7 @@ index 8aa0c2f..9f0aac6 100644
  		c = wmi_put_tlv(p, TAG_CHANNEL, 24);
  		c = put32(c, scan_freqs[i]);
  		c = put32(c, scan_freqs[i]);
-@@ -4259,14 +5665,63 @@ scan_start(void)
+@@ -4259,14 +5666,63 @@ scan_start(void)
  		p = put32(c, 40u << 8);
  	}
  	bool a = wmi_send(CMD_SCAN_CHAN_LIST, m, (uint32_t)(p - m));
@@ -9186,7 +9201,7 @@ index 8aa0c2f..9f0aac6 100644
  	LOG("t=%u ms: scan: chan list (%u ch) %s, vdev %s, passive scan %s", g_ms, NFREQ, a ? "ok" : "FAILED",
  	    b ? "ok" : "FAILED", scanning ? "requested" : "FAILED");
  }
-@@ -4328,618 +5783,1805 @@ htt_publish(void)
+@@ -4328,618 +5784,1805 @@ htt_publish(void)
  static uint8_t *put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); return p + 2; }
  static uint8_t *put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); return p + 8; }
  
@@ -11486,7 +11501,7 @@ index 8aa0c2f..9f0aac6 100644
  #define CMD_VDEV_STOP           0x5006
  #define CMD_VDEV_DOWN           0x5007
  #define CMD_VDEV_INSTALL_KEY    0x5009
-@@ -4972,1135 +7614,2713 @@ w_crypto_selftest(void)
+@@ -4972,1135 +7615,2714 @@ w_crypto_selftest(void)
  #define FC_AUTH                 0xB0
  #define FC_DEAUTH               0xC0
  
@@ -12155,12 +12170,12 @@ index 8aa0c2f..9f0aac6 100644
 -		}
 +	if (nonce != NULL) {
 +		memcpy(k + 13, nonce, 32);
- 	}
++	}
 +	k[93] = (uint8_t)(dlen >> 8);
 +	k[94] = (uint8_t)dlen;
 +	if (dlen) {
 +		memcpy(k + 95, data, dlen);
-+	}
+ 	}
 +	w_hmac_sha1(s_ptk, 16, e + 14, 4 + body, NULL, 0, NULL, 0, mic);
 +	memcpy(k + 77, mic, 16);
 +	(void)w_tx_ether(e, 14 + 4 + body, true);
@@ -13040,6 +13055,22 @@ index 8aa0c2f..9f0aac6 100644
 +				IOSimpleLockUnlock(etxq_lock);
  			}
 +			break;
++		}
++		IOSimpleLockLock(etxq_lock);
++		etxq_head++;
++		IOSimpleLockUnlock(etxq_lock);
++	}
++}
++
++static uint32_t wev_id[32], wev_n[32], wev_cnt;
++
++static void
++wev_table(void)
++{
++	for (uint32_t i = 0; i < wev_cnt; i += 4) {
++		for (int k = 0; k < 3; k++) {
++			LOG("wmi ev: %x x%u, %x x%u, %x x%u, %x x%u", wev_id[i], wev_n[i], wev_id[i + 1], wev_n[i + 1],
++			    wev_id[i + 2], wev_n[i + 2], wev_id[i + 3], wev_n[i + 3]);
  		}
 -		w_eapol_send(0x030A, NULL, NULL, 0);
 -		IOSleep(5);                             /* message 4 out in the clear before the keys go in */
@@ -13053,35 +13084,20 @@ index 8aa0c2f..9f0aac6 100644
 -		LOG("t=%u ms: *** WPA2 keys installed (group key %s, idx %u) ***", g_ms, gtk_len ? "yes" : "NO", gtk_idx);
 -		w_join_end(0);
 -		return;
-+		IOSimpleLockLock(etxq_lock);
-+		etxq_head++;
-+		IOSimpleLockUnlock(etxq_lock);
  	}
  }
  
 -/* ---- the join, step by step from the modem thread */
-+static uint32_t wev_id[32], wev_n[32], wev_cnt;
-+
  static void
 -w_teardown(void)
-+wev_table(void)
++wev_note(uint32_t id, const uint8_t *d, uint32_t len)
  {
 -	if (s_state >= S_START) {
 -		if (s_state >= S_4WAY) {
 -			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
-+	for (uint32_t i = 0; i < wev_cnt; i += 4) {
-+		for (int k = 0; k < 3; k++) {
-+			LOG("wmi ev: %x x%u, %x x%u, %x x%u, %x x%u", wev_id[i], wev_n[i], wev_id[i + 1], wev_n[i + 1],
-+			    wev_id[i + 2], wev_n[i + 2], wev_id[i + 3], wev_n[i + 3]);
- 		}
+-		}
 -		if (s_state >= S_AUTH) {
 -			w_peer(CMD_PEER_DELETE, TAG_PEER_DELETE, false);
-+	}
-+}
-+
-+static void
-+wev_note(uint32_t id, const uint8_t *d, uint32_t len)
-+{
 +	for (uint32_t i = 0; i < wev_cnt; i++) {
 +		if (wev_id[i] == id) {
 +			wev_n[i]++;
@@ -13232,6 +13248,7 @@ index 8aa0c2f..9f0aac6 100644
 +		LOG("t=%u ms: *** WMI READY (fw MAC %02x:%02x:%02x:%02x:%02x:%02x) ***", g_ms, wmi_mac[0], wmi_mac[1],
 +		    wmi_mac[2], wmi_mac[3], wmi_mac[4], wmi_mac[5]);
 +		if (wmi_ready) {
++			g_wpss_state = 1;                   /* fix160 */
 +			w_socwake_req(2, "at WMI READY");   /* fix106: the WAL (CSS_SM) exists now */
 +			if (volcano && w_arg("wifihwm", 0xff) != 0xff) {
 +				bool hm = w_set_hw_mode(w_arg("wifihwm", 0xff));
@@ -13526,12 +13543,11 @@ index 8aa0c2f..9f0aac6 100644
 +	for (int k = 0; k < 2; k++) {
 +		LOG("t=%u ms: wifi-auto: try %u: %.*s %02x:%02x:%02x:**:**:** %u MHz rssi %d", g_ms, w_auto_tries, (int)s_ssid_len,
 +		    s_ssid, s_bssid[0], s_bssid[1], s_bssid[2], (unsigned)bss[best].freq, (int)bss[best].rssi);
- 	}
++	}
 +	s_join_asked = true;
 +	w_auto_next_ms = g_ms + 30000;
- }
- 
--/* every pass of the modem loop */
++}
++
 +extern "C" void topaz_wlan_power(bool on);
 +void
 +topaz_wlan_power(bool on)
@@ -13546,10 +13562,11 @@ index 8aa0c2f..9f0aac6 100644
 +		if (next_scan_ms == 0) {
 +			next_scan_ms = g_ms + 200;              /* a fresh look around for the autojoin */
 +		}
-+	}
+ 	}
 +	LOG("t=%u ms: fix145 wifi power %s (Settings)", g_ms, on ? "on" : "off");
-+}
-+
+ }
+ 
+-/* every pass of the modem loop */
 +/* from the watch loop */
  static void
 -w_join_poll(void)
@@ -13753,7 +13770,10 @@ index 8aa0c2f..9f0aac6 100644
 +	if (out == NULL) {
 +		LOG("cannot create SMP2P item %u", ITEM_SMP2P_OUT);
 +		return;
-+	}
+ 	}
+-	if (!tested) {
+-		tested = true;
+-		crypto_ok = w_crypto_selftest();
 +	if (volcano) {
 +		(void)smp2p_add_out(out, "master-kernel", 0);   /* q6v5 "stop" state */
 +		/* fix90: icnss2 entries; a held soc-wake vote keeps the WLAN SoC out of light sleep */
@@ -13884,15 +13904,15 @@ index 8aa0c2f..9f0aac6 100644
 +		}
 +		IOSleep(1);
  	}
--	if (!tested) {
--		tested = true;
--		crypto_ok = w_crypto_selftest();
+-	if (pass_len != 0 && (!crypto_ok || pass_len < 8 || pass_len > 63)) {
+-		return crypto_ok ? EINVAL : EIO;
 +	LOG("watch done: slave-kernel %08x, %s", sk_last, ready ? "READY" : "NOT ready");
 +	if (glink) {
 +		glink_summary();
  	}
--	if (pass_len != 0 && (!crypto_ok || pass_len < 8 || pass_len > 63)) {
--		return crypto_ok ? EINVAL : EIO;
+-	uint8_t pmk[32] = {};
+-	if (pass_len != 0) {
+-		w_pbkdf2_pmk(pass, pass_len, ssid, ssid_len, pmk);
 +	uint32_t wr = 0;                            /* fix82: watchreset=1 ends a timed test run */
 +	PE_parse_boot_argn("watchreset", &wr, sizeof(wr));
 +	if (wr && seconds) {
@@ -13900,11 +13920,14 @@ index 8aa0c2f..9f0aac6 100644
 +		IOSleep(1000);
 +		volcano_psci_reset(1);
  	}
--	uint8_t pmk[32] = {};
--	if (pass_len != 0) {
--		w_pbkdf2_pmk(pass, pass_len, ssid, ssid_len, pmk);
-+}
-+
+-	int r = w_join_with(ssid, ssid_len, bssid, pass_len != 0 ? pmk : NULL);
+-	bzero(pmk, sizeof(pmk));
+-	return r;
+ }
+ 
+-/* the same with the PMK already made of the passphrase (what wifid hands over) */
+-int
+-topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32])
 +/* ---------------------------------------------------------------- AOP QMP (volcano) */
 +
 +#define QMP_MAGIC           0x4d41494cu
@@ -13927,39 +13950,53 @@ index 8aa0c2f..9f0aac6 100644
 +
 +static bool
 +qmp_wait(uint32_t o, uint32_t want)
-+{
+ {
+-	if (!api_ready || ssid_len == 0 || ssid_len > 32) {
+-		return api_ready ? EINVAL : ENXIO;
 +	for (int i = 0; i < 1000; i++) {
 +		if (qr(o) == want) {
 +			return true;
 +		}
 +		IOSleep(1);
  	}
--	int r = w_join_with(ssid, ssid_len, bssid, pass_len != 0 ? pmk : NULL);
--	bzero(pmk, sizeof(pmk));
--	return r;
+-	return w_join_with(ssid, ssid_len, bssid, pmk);
 +	return false;
  }
  
--/* the same with the PMK already made of the passphrase (what wifid hands over) */
--int
--topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32])
+-static int
+-w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk)
 +static bool
 +qmp_open(void)
  {
--	if (!api_ready || ssid_len == 0 || ssid_len > 32) {
--		return api_ready ? EINVAL : ENXIO;
+-	while (s_state != S_IDLE && s_state != S_UP && s_join_asked) {
+-		IOSleep(50);
+-	}
+-	memcpy(s_ssid, ssid, ssid_len);
+-	s_ssid_len = (uint8_t)ssid_len;
+-	if (bssid != NULL) {
+-		memcpy(s_bssid, bssid, 6);
+-	} else {
+-		bzero(s_bssid, 6);
 +	static bool open;
 +	if (open) {
 +		return true;
  	}
--	return w_join_with(ssid, ssid_len, bssid, pmk);
+-	if (pmk != NULL) {
+-		memcpy(s_pmk, pmk, 32);
+-	} else {
+-		bzero(s_pmk, 32);
 +	if (qmp == NULL) {
 +		qmp = (volatile uint8_t *)ml_io_map(QMP_PA, 0x1000);
-+	}
+ 	}
+-	uint32_t before = s_join_done;
+-	s_join_asked = true;
+-	for (int i = 0; i < 300 && s_join_done == before; i++) {   /* 30 s */
+-		IOSleep(100);
 +	if (qmp == NULL || qr(0) != QMP_MAGIC || qr(4) != 1) {
 +		LOG("qmp: no AOP message RAM (magic %x version %x)", qmp ? qr(0) : 0, qmp ? qr(4) : 0);
 +		return false;
-+	}
+ 	}
+-	return s_join_done != before ? s_result : ETIMEDOUT;
 +	LOG("qmp: mcore link %x/%x ch %x/%x, ucore link %x ch %x, mbox %x+%x", qr(QMP_MCORE_LINK), qr(QMP_MCORE_LINK_ACK),
 +	    qr(QMP_MCORE_CH), qr(QMP_MCORE_CH_ACK), qr(QMP_UCORE_LINK), qr(QMP_UCORE_CH), qr(QMP_MCORE_OFF), qr(QMP_MCORE_SIZE));
 +	qw(QMP_UCORE_LINK_ACK, qr(QMP_UCORE_LINK));
@@ -13977,82 +14014,46 @@ index 8aa0c2f..9f0aac6 100644
 +	return open;
  }
  
--static int
--w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk)
+-int
+-topaz_wlan_leave(void)
 +static bool
 +qmp_send(const char *msg)
  {
--	while (s_state != S_IDLE && s_state != S_UP && s_join_asked) {
--		IOSleep(50);
+-	s_leave_asked = true;
+-	return 0;
 +	if (!qmp_open()) {
 +		return false;
- 	}
--	memcpy(s_ssid, ssid, ssid_len);
--	s_ssid_len = (uint8_t)ssid_len;
--	if (bssid != NULL) {
--		memcpy(s_bssid, bssid, 6);
--	} else {
--		bzero(s_bssid, 6);
++	}
 +	uint32_t off = qr(QMP_MCORE_OFF), size = qr(QMP_MCORE_SIZE), len = (uint32_t)strlen(msg) + 1;
 +	uint32_t padded = (len + 3) & ~3u;
 +	if (size < 8 || padded > size - 4 || off + size > 0x1000) {
 +		LOG("qmp: message too long (%u, mbox %u)", len, size);
 +		return false;
- 	}
--	if (pmk != NULL) {
--		memcpy(s_pmk, pmk, 32);
--	} else {
--		bzero(s_pmk, 32);
++	}
 +	for (uint32_t i = 0; i < padded; i += 4) {
 +		uint32_t w = 0;
 +		memcpy(&w, msg + i, MIN(4u, len > i ? len - i : 0));
 +		qw(off + 4 + i, w);
- 	}
--	uint32_t before = s_join_done;
--	s_join_asked = true;
--	for (int i = 0; i < 300 && s_join_done == before; i++) {   /* 30 s */
--		IOSleep(100);
++	}
 +	qw(off, padded);
 +	doorbell(QMP_IRQ_BIT);
 +	bool done = qmp_wait(off, 0);
 +	LOG("qmp: \"%s\": %s", msg, done ? "taken" : "TIMEOUT");
 +	if (!done) {
 +		qw(off, 0);
- 	}
--	return s_join_done != before ? s_result : ETIMEDOUT;
++	}
 +	return done;
  }
  
--int
--topaz_wlan_leave(void)
+-bool
+-topaz_wlan_joined(void)
 +/* ---------------------------------------------------------------- PAS boot */
 +
 +static bool
 +loadable(const struct elf32_phdr *p)
  {
--	s_leave_asked = true;
--	return 0;
-+	return p->p_type == PT_LOAD && p->p_memsz != 0 && (p->p_flags & MDT_TYPE_MASK) != MDT_TYPE_HASH;
- }
- 
--bool
--topaz_wlan_joined(void)
-+#define SPMI_CORE_PA        0x0c400000u
-+#define SPMI_CNFG_PA        0x0c42d000u
-+#define SPMI_OBS_PA         0x0c440000u
-+#define SPMI_CHNLS_PA       0x0c500000u
-+#define IPA_PPID            0x588u              /* PMR735B SID 5, GPIO1 block 0x88xx */
-+
-+static volatile uint8_t *sp_obs_page, *sp_chnl;
-+static uint32_t sp_obs_off;
-+
-+static uint32_t
-+sp_r32(volatile uint8_t *b, uint32_t o)
- {
 -	return s_state == S_UP;
-+	uint32_t v = *(volatile uint32_t *)(b + o);
-+	__asm__ volatile ("dmb oshld" ::: "memory");
-+	return v;
++	return p->p_type == PT_LOAD && p->p_memsz != 0 && (p->p_flags & MDT_TYPE_MASK) != MDT_TYPE_HASH;
  }
  
 -/* frames from the network stack wait here for the modem thread */
@@ -14060,14 +14061,30 @@ index 8aa0c2f..9f0aac6 100644
 -static struct { uint16_t len; uint8_t d[1514]; } etxq[ETXQ];
 -static volatile uint32_t etxq_head, etxq_tail;
 -static IOSimpleLock *etxq_lock;
--
++#define SPMI_CORE_PA        0x0c400000u
++#define SPMI_CNFG_PA        0x0c42d000u
++#define SPMI_OBS_PA         0x0c440000u
++#define SPMI_CHNLS_PA       0x0c500000u
++#define IPA_PPID            0x588u              /* PMR735B SID 5, GPIO1 block 0x88xx */
+ 
 -bool
 -topaz_wlan_transmit(const uint8_t *frame, size_t length)
-+static bool
-+sp_wait(volatile uint8_t *b, uint32_t o, uint32_t *st)
++static volatile uint8_t *sp_obs_page, *sp_chnl;
++static uint32_t sp_obs_off;
++
++static uint32_t
++sp_r32(volatile uint8_t *b, uint32_t o)
  {
 -	if (s_state != S_UP || length < 14 || length > 1514 || etxq_lock == NULL) {
 -		return false;
++	uint32_t v = *(volatile uint32_t *)(b + o);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static bool
++sp_wait(volatile uint8_t *b, uint32_t o, uint32_t *st)
++{
 +	for (int i = 0; i < 1000; i++) {
 +		*st = sp_r32(b, o + 0x08);
 +		if (*st & 1) {
@@ -14119,30 +14136,6 @@ index 8aa0c2f..9f0aac6 100644
  	return ok;
  }
  
--static void
--w_tx_pump(void)
--{
--	static uint8_t one[1514];
--	for (int n = 0; n < 16 && etxq_head != etxq_tail; n++) {
--		uint16_t len;
--		IOSimpleLockLock(etxq_lock);
--		uint32_t i = etxq_head % ETXQ;
--		len = etxq[i].len;
--		memcpy(one, etxq[i].d, len);
--		IOSimpleLockUnlock(etxq_lock);
--		if (s_state != S_UP || !w_tx_ether(one, len, false)) {
--			if (s_state != S_UP) {
--				IOSimpleLockLock(etxq_lock);
--				etxq_head = etxq_tail;          /* not joined: drop them */
--				IOSimpleLockUnlock(etxq_lock);
--			}
--			break;
--		}
--		IOSimpleLockLock(etxq_lock);
--		etxq_head++;
--		IOSimpleLockUnlock(etxq_lock);
--	}
--}
 +/* fix140: Android (Wi-Fi on) PMIC snapshot, regmap debugfs bus 0: regs 0x08, 0x40..0x4f of LDO/SMPS/CLK/GPIO */
 +static const struct { uint16_t ppid; uint8_t ty, st; uint32_t mask; uint8_t v[17]; } pm_andr[] = {
 +	{ 0x50, 0x06, 0x04, 0x1ffff, { 0xeb, 0x00, 0x06, 0x01, 0x01, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x30, 0x01, 0x00, 0x01 } },
@@ -14283,30 +14276,33 @@ index 8aa0c2f..9f0aac6 100644
 +	{ 0x790, 0x10, 0x10, 0x1ffff, { 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
 +	{ 0x791, 0x10, 0x10, 0x1ffff, { 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
 +};
- 
++
 +/* fix140: full PMIC diff against the Android (Wi-Fi on) snapshot pm_andr: every LDO/SMPS/CLK/GPIO peripheral on
 + * SPMI bus 0, regs 0x08 + 0x40..0x4f read through the observer channel of its APID. Logs only the differences:
 + * "fix140 pmd <when> <ppid> t<type>/<sub>: <reg>=<ios>/<android> ...". Boot-arg wifipmd=0 turns it off. */
  static void
--wmi_rx(const uint8_t *d, uint32_t len)
+-w_tx_pump(void)
 +w_pmdiff(const char *when)
  {
--	uint32_t id;
--	if (len < 4) {
+-	static uint8_t one[1514];
+-	for (int n = 0; n < 16 && etxq_head != etxq_tail; n++) {
+-		uint16_t len;
+-		IOSimpleLockLock(etxq_lock);
+-		uint32_t i = etxq_head % ETXQ;
+-		len = etxq[i].len;
+-		memcpy(one, etxq[i].d, len);
+-		IOSimpleLockUnlock(etxq_lock);
+-		if (s_state != S_UP || !w_tx_ether(one, len, false)) {
+-			if (s_state != S_UP) {
+-				IOSimpleLockLock(etxq_lock);
+-				etxq_head = etxq_tail;          /* not joined: drop them */
+-				IOSimpleLockUnlock(etxq_lock);
 +	static volatile uint8_t *core, *obs;
 +	static uint16_t apid_of[0x800];
 +	static bool inited;
 +	if (w_arg("wifipmd", 1) == 0) {
- 		return;
- 	}
--	memcpy(&id, d, 4);
--	id &= 0xFFFFFF;
--	switch (id) {
--	case WMI_EV_SERVICE_AVAILABLE: {
--		uint16_t tag;
--		memcpy(&tag, d + 6, 2);
--		if (len >= 12 + sizeof(wmi_svc_ext) && tag == TAG_SERVICE_AVAILABLE) {
--			memcpy(wmi_svc_ext, d + 12, sizeof(wmi_svc_ext));
++		return;
++	}
 +	if (!inited) {
 +		inited = true;
 +		core = (volatile uint8_t *)ml_io_map(SPMI_CORE_PA, 0x3000);
@@ -14326,15 +14322,13 @@ index 8aa0c2f..9f0aac6 100644
 +			uint32_t ppid = (m >> 8) & 0xFFF;
 +			if (m != 0 && ppid < 0x800 && apid_of[ppid] == 0xFFFF) {
 +				apid_of[ppid] = (uint16_t)i;
-+			}
+ 			}
+-			break;
  		}
--		break;
+-		IOSimpleLockLock(etxq_lock);
+-		etxq_head++;
+-		IOSimpleLockUnlock(etxq_lock);
  	}
--	case WMI_EV_SERVICE_READY:
--		LOG("t=%u ms: wmi: SERVICE_READY, %u bytes", g_ms, len);
--		wmi_svc_ready(d + 4, len - 4);
--		if (!wmi_init_sent) {
--			wmi_send_init();
 +	if (core == NULL) {
 +		return;
 +	}
@@ -14347,15 +14341,7 @@ index 8aa0c2f..9f0aac6 100644
 +		if (apid == 0xFFFF) {
 +			nf++;
 +			continue;
- 		}
--		break;
--	case WMI_EV_READY:
--		for (uint32_t o = 4; o + 4 <= len;) {
--			uint16_t l, tag;
--			memcpy(&l, d + o, 2);
--			memcpy(&tag, d + o + 2, 2);
--			if (o + 4 + l > len) {
--				break;
++		}
 +		sp_obs_page = obs;
 +		sp_obs_off = 0x20u * apid;
 +		char line[200];
@@ -14369,50 +14355,28 @@ index 8aa0c2f..9f0aac6 100644
 +		for (int r = 0; r < 17 && ty == pm_andr[e].ty; r++) {
 +			if (!(pm_andr[e].mask & (1u << r))) {
 +				continue;
- 			}
--			if (tag == TAG_READY_EVENT && l >= 24 + 8 + 4) {
--				memcpy(wmi_mac, d + o + 4 + 24, 6);
--				wmi_ready = true;
++			}
 +			int v = sp_read(regs[r]);
 +			if (v != pm_andr[e].v[r] && n < (int)sizeof(line) - 12) {
 +				n += snprintf(line + n, sizeof(line) - n, " %02x=%02x/%02x", regs[r], v & 0xff, pm_andr[e].v[r]);
 +				bad++;
- 			}
--			o += 4 + l;
- 		}
--		LOG("t=%u ms: *** WMI READY (fw MAC %02x:%02x:%02x:%02x:%02x:%02x) ***", g_ms, wmi_mac[0], wmi_mac[1],
--		    wmi_mac[2], wmi_mac[3], wmi_mac[4], wmi_mac[5]);
--		if (wmi_ready) {
--			htt_start();                        /* the host rx ring first, then the scan */
++			}
++		}
 +		nc++;
 +		if (bad) {
 +			nd++;
 +			for (int k = 0; k < 2; k++) {
 +				LOG("fix140 pmd %s %s", when, line);
 +			}
- 		}
--		break;
--	case WMI_EV_SCAN:
--		scan_event(d + 4, len - 4);
--		break;
--	case WMI_EV_MGMT_RX:
--		scan_mgmt_rx(d + 4, len - 4);
--		break;
--	case 0x5001:                                /* VDEV_START_RESP */
--	case 0x6001:                                /* PEER_STA_KICKOUT */
--		w_join_event(id, d + 4, len - 4);
--		break;
--	default:
--		break;
++		}
 +	}
 +	sp_obs_page = save_page;
 +	sp_obs_off = save_off;
 +	for (int k = 0; k < 3; k++) {
 +		LOG("fix140 pmd %s: %u periphs compared, %u differ, %u without apid", when, nc, nd, nf);
- 	}
- }
- 
--/* from the watch loop */
++	}
++}
++
 +
 +/* fix143: PMIC GPIOs that differ from Android (fix140 pmd), set before the WPSS boot:
 + *  - PMK8550 GPIO5 (ppid 0x0bc): Android DT hog "function func1" = the 32 kHz SLEEP_CLK output to the WCN6750
@@ -14444,32 +14408,39 @@ index 8aa0c2f..9f0aac6 100644
 +	sp_obs_page = (volatile uint8_t *)ml_io_map(SPMI_OBS_PA + ((0x20 * apid) & ~0xFFFu), 0x1000);
 +	sp_chnl = (volatile uint8_t *)ml_io_map(SPMI_CHNLS_PA + 0x1000 * apid, 0x1000);
 +	return sp_obs_page != NULL && sp_chnl != NULL;
-+}
-+
+ }
+ 
  static void
--radio_poll(unsigned ms)
+-wmi_rx(const uint8_t *d, uint32_t len)
 +w_pmgpio(const char *when)
  {
--	(void)ms;
--	if (w_cap_retry_ms != 0 && g_ms >= w_cap_retry_ms) {
--		w_cap_retry_ms = 0;
--		w_simple(WLFW_CAP, "cap sent again");
+-	uint32_t id;
+-	if (len < 4) {
 +	uint32_t m = w_arg("wifipmg", 7);
 +	if (m == 0) {
-+		return;
+ 		return;
  	}
--	if (!ce_up) {
+-	memcpy(&id, d, 4);
+-	id &= 0xFFFFFF;
+-	switch (id) {
+-	case WMI_EV_SERVICE_AVAILABLE: {
+-		uint16_t tag;
+-		memcpy(&tag, d + 6, 2);
+-		if (len >= 12 + sizeof(wmi_svc_ext) && tag == TAG_SERVICE_AVAILABLE) {
+-			memcpy(wmi_svc_ext, d + 12, sizeof(wmi_svc_ext));
+-		}
+-		break;
 +	volatile uint8_t *core = (volatile uint8_t *)ml_io_map(SPMI_CORE_PA, 0x3000);
 +	volatile uint8_t *cnfg = (volatile uint8_t *)ml_io_map(SPMI_CNFG_PA, 0x1000);
 +	if (core == NULL || cnfg == NULL) {
 +		LOG("fix143 pmg: map failed");
- 		return;
++		return;
  	}
--	(void)ce_poll();
--	htt_poll();
--	if (scan_started && !api_ready) {
--		if (etxq_lock == NULL) {
--			etxq_lock = IOSimpleLockAlloc();
+-	case WMI_EV_SERVICE_READY:
+-		LOG("t=%u ms: wmi: SERVICE_READY, %u bytes", g_ms, len);
+-		wmi_svc_ready(d + 4, len - 4);
+-		if (!wmi_init_sent) {
+-			wmi_send_init();
 +	volatile uint8_t *save_page = sp_obs_page, *save_chnl = sp_chnl;
 +	uint32_t save_off = sp_obs_off;
 +	uint32_t count = sp_r32(core, 4) & 0x7FF;
@@ -14482,26 +14453,23 @@ index 8aa0c2f..9f0aac6 100644
 +		if (!(m & (1u << g))) {
 +			continue;
  		}
--		api_ready = true;
--		LOG("t=%u ms: wlan: radio ready for the rest of the kernel", g_ms);
--		if (topaz_wlan_ready_hook != NULL) {
--			topaz_wlan_ready_hook();
+-		break;
+-	case WMI_EV_READY:
+-		for (uint32_t o = 4; o + 4 <= len;) {
+-			uint16_t l, tag;
+-			memcpy(&l, d + o, 2);
+-			memcpy(&tag, d + o + 2, 2);
+-			if (o + 4 + l > len) {
+-				break;
+-			}
+-			if (tag == TAG_READY_EVENT && l >= 24 + 8 + 4) {
+-				memcpy(wmi_mac, d + o + 4 + 24, 6);
+-				wmi_ready = true;
 +		uint32_t apid, owner;
 +		if (!w_pm_chan(core, cnfg, count, ppids[g], &apid, &owner)) {
 +			LOG("fix143 pmg %s %s: no apid / map failed", when, names[g]);
 +			continue;
- 		}
--	}
--	if (api_ready) {
--		w_join_poll();
--		w_tx_pump();
--	}
--	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP)) {
--		api_scan_asked = false;
--		next_scan_ms = 0;
--		scanning = scan_send_start();
--		if (!scanning) {
--			api_scans_done++;
++		}
 +		int ty = sp_read(0x04), md = sp_read(0x40), src = sp_read(0x44), en = sp_read(0x46), pl = sp_read(0x42);
 +		bool ok = false, wrote = false;
 +		if (ty == 0x10 && owner == 0) {
@@ -14515,25 +14483,39 @@ index 8aa0c2f..9f0aac6 100644
 +				ok = sp_write(0x41, 0x00) && sp_write(0x42, 0x05) && sp_write(0x45, 0x01) &&
 +				    sp_write(0x40, 0x01) && sp_write(0x44, 0x02) && sp_write(0x46, 0x80);
 +				wrote = true;
-+			}
-+		}
+ 			}
+-			o += 4 + l;
+ 		}
+-		LOG("t=%u ms: *** WMI READY (fw MAC %02x:%02x:%02x:%02x:%02x:%02x) ***", g_ms, wmi_mac[0], wmi_mac[1],
+-		    wmi_mac[2], wmi_mac[3], wmi_mac[4], wmi_mac[5]);
+-		if (wmi_ready) {
+-			htt_start();                        /* the host rx ring first, then the scan */
 +		int md2 = sp_read(0x40), src2 = sp_read(0x44), en2 = sp_read(0x46), st = sp_read(0x08);
 +		for (int k = 0; k < 3; k++) {
 +			LOG("fix143 pmg %s %s apid %u owner %u: type %x mode %x->%x pull %x src %x->%x en %x->%x st %x %s", when,
 +			    names[g], apid, owner, ty & 0xff, md & 0xff, md2 & 0xff, pl & 0xff, src & 0xff, src2 & 0xff,
 +			    en & 0xff, en2 & 0xff, st & 0xff, wrote ? (ok ? "WRITTEN" : "WRITE FAILED") : "untouched");
  		}
+-		break;
+-	case WMI_EV_SCAN:
+-		scan_event(d + 4, len - 4);
+-		break;
+-	case WMI_EV_MGMT_RX:
+-		scan_mgmt_rx(d + 4, len - 4);
+-		break;
+-	case 0x5001:                                /* VDEV_START_RESP */
+-	case 0x6001:                                /* PEER_STA_KICKOUT */
+-		w_join_event(id, d + 4, len - 4);
+-		break;
+-	default:
+-		break;
  	}
--	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms) {
--		next_scan_ms = 0;
--		scanning = scan_send_start();
--		LOG("t=%u ms: scan: passive scan %u %s", g_ms, scans + 1, scanning ? "requested" : "FAILED");
--	}
 +	sp_obs_page = save_page;
 +	sp_obs_off = save_off;
 +	sp_chnl = save_chnl;
  }
  
+-/* from the watch loop */
 +static volatile uint8_t *sp131_page[3];
 +static int g_m131[3][3][6];
 +static bool g_m131v[3];
@@ -14541,24 +14523,26 @@ index 8aa0c2f..9f0aac6 100644
 +static const uint16_t sp131_ppid[3] = { 0x19b, 0x19e, 0x1a1 };
 +
  static void
--svc_announce(void)
+-radio_poll(unsigned ms)
 +w_smps_dump(const char *why)
  {
--	static const uint32_t svc[][3] = {
--		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
--		{ 4096, 1,     PORT_TFTP },             /* tftp */
--		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
--	};
--	for (unsigned i = 0; i < 3; i++) {
--		struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, svc[i][0], svc[i][1], QRTR_NODE_APPS, svc[i][2] };
--		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
+-	(void)ms;
+-	if (w_cap_retry_ms != 0 && g_ms >= w_cap_retry_ms) {
+-		w_cap_retry_ms = 0;
+-		w_simple(WLFW_CAP, "cap sent again");
 +	if (w_arg("wifismps", 1) == 0) {
 +		return;
-+	}
+ 	}
+-	if (!ce_up) {
 +	volatile uint8_t *core = (volatile uint8_t *)ml_io_map(SPMI_CORE_PA, 0x3000);
 +	if (core == NULL) {
-+		return;
-+	}
+ 		return;
+ 	}
+-	(void)ce_poll();
+-	htt_poll();
+-	if (scan_started && !api_ready) {
+-		if (etxq_lock == NULL) {
+-			etxq_lock = IOSimpleLockAlloc();
 +	uint32_t count = sp_r32(core, 4) & 0x7FF;
 +	if (count == 0 || count > 1024) {
 +		return;
@@ -14579,24 +14563,56 @@ index 8aa0c2f..9f0aac6 100644
 +					break;
 +				}
 +			}
-+		}
+ 		}
+-		api_ready = true;
+-		LOG("t=%u ms: wlan: radio ready for the rest of the kernel", g_ms);
+-		if (topaz_wlan_ready_hook != NULL) {
+-			topaz_wlan_ready_hook();
 +		if (sp131_page[j] == NULL) {
 +			continue;
-+		}
+ 		}
+-	}
+-	if (api_ready) {
+-		w_join_poll();
+-		w_tx_pump();
+-	}
+-	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP)) {
+-		api_scan_asked = false;
+-		next_scan_ms = 0;
+-		scanning = scan_send_start();
+-		if (!scanning) {
+-			api_scans_done++;
 +		sp_obs_page = sp131_page[j];
 +		sp_obs_off = sp131_off[j];
 +		static const uint8_t regs[6] = { 0x04, 0x08, 0x40, 0x41, 0x45, 0x46 };
 +		for (int q = 0; q < 6; q++) {
 +			r[j][q] = sp_read(regs[q]);
-+		}
-+	}
+ 		}
+ 	}
+-	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms) {
+-		next_scan_ms = 0;
+-		scanning = scan_send_start();
+-		LOG("t=%u ms: scan: passive scan %u %s", g_ms, scans + 1, scanning ? "requested" : "FAILED");
 +	sp_obs_page = sp;
 +	sp_obs_off = so;
 +	{
 +		int w = why[0] == 'b' && why[1] == 'o' ? 0 : (why[0] == 'a' ? 1 : 2);
 +		memcpy(g_m131[w], r, sizeof(r));
 +		g_m131v[w] = true;
-+	}
+ 	}
+-}
+-
+-static void
+-svc_announce(void)
+-{
+-	static const uint32_t svc[][3] = {
+-		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
+-		{ 4096, 1,     PORT_TFTP },             /* tftp */
+-		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
+-	};
+-	for (unsigned i = 0; i < 3; i++) {
+-		struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, svc[i][0], svc[i][1], QRTR_NODE_APPS, svc[i][2] };
+-		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
 +	for (int k = 0; k < 2; k++) {
 +		LOG("t=%u ms: fix131 smps (%s): S1 ty %x st %x %u mV mode %x en %x | S2 ty %x st %x %u mV mode %x en %x | S3 ty %x st %x %u mV mode %x en %x",
 +		    g_ms, why, r[0][0], r[0][1], (r[0][3] << 8) | r[0][2], r[0][4], r[0][5], r[1][0], r[1][1], (r[1][3] << 8) | r[1][2],
@@ -15071,7 +15087,7 @@ index 8aa0c2f..9f0aac6 100644
  }
  
  static bool
-@@ -6112,8 +10332,8 @@ modem_boot(void)
+@@ -6112,8 +10334,8 @@ modem_boot(void)
  	uint32_t min_a = ~0u, max_a = 0, hash = ~0u;
  	bool relocate = false, ok = false;
  
@@ -15082,7 +15098,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (part == NULL) {
  		return false;
  	}
-@@ -6121,24 +10341,35 @@ modem_boot(void)
+@@ -6121,24 +10343,35 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -15122,7 +15138,7 @@ index 8aa0c2f..9f0aac6 100644
  			goto out;
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
-@@ -6156,8 +10387,8 @@ modem_boot(void)
+@@ -6156,8 +10389,8 @@ modem_boot(void)
  			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  		}
  		LOG("phdrs=%u hash=%u region %08x..%08x relocate=%u", eh->e_phnum, hash, min_a, max_a, relocate);
@@ -15133,7 +15149,7 @@ index 8aa0c2f..9f0aac6 100644
  			goto out;
  		}
  
-@@ -6175,7 +10406,7 @@ modem_boot(void)
+@@ -6175,7 +10408,7 @@ modem_boot(void)
  		} else {
  			/* split firmware: the hash segment is its own .bNN file (qcom_mdt_read_metadata) */
  			char hname[16];
@@ -15142,7 +15158,7 @@ index 8aa0c2f..9f0aac6 100644
  			int64_t got = fw_read(hname, meta + hdr, ph[hash].p_filesz);
  			LOG("hash from %s: %lld of %u bytes", hname, got, ph[hash].p_filesz);
  			if (got != (int64_t)ph[hash].p_filesz) {
-@@ -6214,7 +10445,7 @@ modem_boot(void)
+@@ -6214,7 +10447,7 @@ modem_boot(void)
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
  			if (ph[i].p_filesz != 0) {
@@ -15151,7 +15167,7 @@ index 8aa0c2f..9f0aac6 100644
  				got = fw_read(name, dst, ph[i].p_filesz);
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
-@@ -6273,18 +10504,24 @@ topaz_soc_map(void)
+@@ -6273,18 +10506,24 @@ topaz_soc_map(void)
  	}
  	state = -1;
  	soc_lock = IOLockAlloc();
@@ -15178,7 +15194,7 @@ index 8aa0c2f..9f0aac6 100644
  	tcsr_mutex = (volatile uint8_t *)ml_io_map(TCSR_MUTEX_PA, 0x4000);
  	if (err != 0) {
  		LOG("partition %s: %d", fw_part, err);
-@@ -6343,6 +10580,14 @@ topaz_pool_alloc(uint64_t size, uint64_t *pa)
+@@ -6343,6 +10582,14 @@ topaz_pool_alloc(uint64_t size, uint64_t *pa)
  extern "C" int64_t
  topaz_part_fw_size(const char *path)
  {
@@ -15193,7 +15209,7 @@ index 8aa0c2f..9f0aac6 100644
  	int i = fw_all_find(path);
  	return i < 0 ? -1 : (int64_t)fw_all[i].size;
  }
-@@ -6350,10 +10595,120 @@ topaz_part_fw_size(const char *path)
+@@ -6350,10 +10597,128 @@ topaz_part_fw_size(const char *path)
  extern "C" bool
  topaz_part_fw_read(const char *path, uint64_t off, void *dst, uint64_t n)
  {
@@ -15215,6 +15231,14 @@ index 8aa0c2f..9f0aac6 100644
 +topaz_is_volcano(void)
 +{
 +	return volcano;
++}
++
++/* fix160: ADSP boot waits for this; booting both at once leaves WPSS stuck before PAS (no en0). 0 = WPSS boot
++ * in progress, 1 = WMI READY, 2 = no WPSS / boot failed */
++extern "C" int
++topaz_wpss_state(void)
++{
++	return g_wpss_state;
 +}
 +
 +/* volcano: IPCC doorbell, client (3 = LPASS, 0x18 = WPSS, 0 = AOP) + signal (0 GLINK, 2 SMP2P) */
@@ -15314,7 +15338,7 @@ index 8aa0c2f..9f0aac6 100644
  extern "C" bool
  topaz_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  {
-@@ -6374,12 +10729,19 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -6374,12 +10739,21 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
  		return;
  	}
  	LOG("SMEM version %u", *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16);
@@ -15333,10 +15357,12 @@ index 8aa0c2f..9f0aac6 100644
  	if (modem_boot()) {
 -		modem_watch(smem_partition(0, 1), watch);
 +		modem_watch(smem_partition(0, R_PID), watch);
++	} else {
++		g_wpss_state = 2;                       /* fix160 */
  	}
  	/* keep the mappings: the modem uses SMEM from now on */
  	thread_terminate(current_thread());
-@@ -6387,6 +10749,69 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -6387,6 +10761,69 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
  
  extern "C" void topaz_sta_init(void);
  
@@ -15406,7 +15432,7 @@ index 8aa0c2f..9f0aac6 100644
  extern "C" void
  topaz_modem_init(void)
  {
-@@ -6394,11 +10819,33 @@ topaz_modem_init(void)
+@@ -6394,11 +10831,36 @@ topaz_modem_init(void)
  	uint32_t on = 0;
  	thread_t thread;
  
@@ -15431,6 +15457,9 @@ index 8aa0c2f..9f0aac6 100644
 +		on = 1;
 +		w_auto_load();
 +	}
++	if (!volcano) {
++		g_wpss_state = 2;                       /* fix160 */
++	}
 +	if (started || (!volcano && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on == 0))) {
  		return;
  	}
@@ -15442,7 +15471,7 @@ index 8aa0c2f..9f0aac6 100644
  	if (kernel_thread_start(topaz_modem_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
-@@ -6406,4 +10853,5 @@ topaz_modem_init(void)
+@@ -6406,4 +10868,5 @@ topaz_modem_init(void)
  
  #else
  extern "C" void topaz_modem_init(void) {}
