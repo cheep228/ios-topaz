@@ -145,10 +145,10 @@ index 7fd9be1..f61e54a 100644
  #if CONFIG_MACF
 diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
 new file mode 100755
-index 0000000..a2f9671
+index 0000000..2608372
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,319 @@
 +/*
 + * volcano: WCN6750 Bluetooth HCI over HS-UART (QUP1 SE4 @0x890000, polled FIFO).
 + * Step 1 (sweetbt=1): pins 48..51 -> qup1_se4 (func 1), SE clock (GCC 0x1e3c8 RCG, vote 0x52010 bit 8),
@@ -386,43 +386,63 @@ index 0000000..a2f9671
 +	}
 +	bt_pins();
 +
-+	unsigned over = (unsigned)arg("btover", 16), baud = 115200;
-+	unsigned div = (fclk + over * baud / 2) / (over * baud);
-+	wr(bt_se, SE_GENI_DMA_MODE_EN, 0);
-+	wr(bt_se, SE_GENI_CLK_SEL, 0);
-+	wr(bt_se, GENI_SER_M_CLK_CFG, (div << 4) | 1u);
-+	wr(bt_se, GENI_SER_S_CLK_CFG, (div << 4) | 1u);
-+	wr(bt_se, SE_GENI_TX_PACKING_CFG0, PACK0);
-+	wr(bt_se, SE_GENI_TX_PACKING_CFG1, PACK1);
-+	wr(bt_se, SE_GENI_RX_PACKING_CFG0, PACK0);
-+	wr(bt_se, SE_GENI_RX_PACKING_CFG1, PACK1);
-+	wr(bt_se, SE_UART_TX_TRANS_CFG, arg("btcts", 0) ? 0u : 2u);   /* bit1 = ignore CTS */
-+	wr(bt_se, SE_UART_TX_WORD_LEN, 8);
-+	wr(bt_se, SE_UART_RX_WORD_LEN, 8);
-+	wr(bt_se, SE_UART_TX_STOP_BIT_LEN, 0);
-+	wr(bt_se, SE_UART_TX_PARITY_CFG, 0);
-+	wr(bt_se, SE_UART_RX_PARITY_CFG, 0);
-+	wr(bt_se, SE_UART_RX_TRANS_CFG, 0);
-+	wr(bt_se, SE_UART_RX_STALE_CNT, 10 * 16);
-+	wr(bt_se, SE_UART_MANUAL_RFR, 1u << 31);                     /* manual RFR, "ready": controller may send */
-+	wr(bt_se, SE_GENI_TX_WATERMARK, 0);
-+	wr(bt_se, SE_GENI_RX_WATERMARK, 4);
-+	wr(bt_se, SE_GENI_RX_RFR_WATERMARK, 12);
-+	wr(bt_se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
-+	wr(bt_se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
-+	wr(bt_se, SE_GENI_S_CMD0, UART_START_READ << 27);
-+	printf("SWEET BT: uart 115200 div %u over %u fclk %u, status %#x\n", div, over, fclk, rd(bt_se, SE_GENI_STATUS));
-+
-+	(void)bt_rx("open", 500);
-+	static const uint8_t ver[] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };         /* QCA EDL_PATCH_VER_REQ */
-+	bt_tx(ver, sizeof(ver));
-+	(void)bt_rx("EDL_PATCH_VER", 1500);
-+	static const uint8_t rst[] = { 0x01, 0x03, 0x0c, 0x00 };               /* HCI_Reset */
-+	bt_tx(rst, sizeof(rst));
-+	(void)bt_rx("HCI_Reset", 1500);
-+	static const uint8_t lver[] = { 0x01, 0x01, 0x10, 0x00 };              /* HCI_Read_Local_Version */
-+	bt_tx(lver, sizeof(lver));
-+	(void)bt_rx("Read_Local_Version", 1500);
++	/* power-cycle the controller: Android may have left it running at 3 Mbaud */
++	if (bt_pin[5] != NULL && arg("btcycle", 1)) {
++		bt_pin[5][0] = 0x200u;                  /* gpio53 out */
++		bt_pin[5][1] = 0;
++		IOSleep(150);
++		bt_pin[5][1] = 2;
++		IOSleep(200);
++		printf("SWEET BT: bt-en cycled, cfg %x io %x\n", bt_pin[5][0], bt_pin[5][1]);
++	}
++	/* attempts: {clock MHz (7 = 7.3728, 48), baud, oversampling} */
++	static const uint32_t att[][3] = { { 7, 115200, 16 }, { 7, 115200, 32 }, { 48, 3000000, 16 }, { 7, 115200, 16 } };
++	for (unsigned k = 0; k < sizeof(att) / sizeof(att[0]); k++) {
++		bool ok48 = att[k][0] == 48;
++		bool rr = ok48 ? bt_rate(6, 1, 4, 25) : bt_rate(6, 1, 384, 15625);
++		fclk = ok48 ? 48000000u : 7372800u;
++		unsigned over = att[k][2], baud = att[k][1];
++		unsigned div = (fclk + over * baud / 2) / (over * baud);
++		wr(bt_se, SE_GENI_S_CMD_CTRL, 2);       /* abort a running read */
++		IOSleep(2);
++		wr(bt_se, SE_GENI_DMA_MODE_EN, 0);
++		wr(bt_se, SE_GENI_CLK_SEL, 0);
++		wr(bt_se, GENI_SER_M_CLK_CFG, (div << 4) | 1u);
++		wr(bt_se, GENI_SER_S_CLK_CFG, (div << 4) | 1u);
++		wr(bt_se, SE_GENI_TX_PACKING_CFG0, PACK0);
++		wr(bt_se, SE_GENI_TX_PACKING_CFG1, PACK1);
++		wr(bt_se, SE_GENI_RX_PACKING_CFG0, PACK0);
++		wr(bt_se, SE_GENI_RX_PACKING_CFG1, PACK1);
++		wr(bt_se, SE_UART_TX_TRANS_CFG, arg("btcts", 0) ? 0u : 2u);   /* bit1 = ignore CTS */
++		wr(bt_se, SE_UART_TX_WORD_LEN, 8);
++		wr(bt_se, SE_UART_RX_WORD_LEN, 8);
++		wr(bt_se, SE_UART_TX_STOP_BIT_LEN, 0);
++		wr(bt_se, SE_UART_TX_PARITY_CFG, 0);
++		wr(bt_se, SE_UART_RX_PARITY_CFG, 0);
++		wr(bt_se, SE_UART_RX_TRANS_CFG, 0);
++		wr(bt_se, SE_UART_RX_STALE_CNT, 10 * 16);
++		wr(bt_se, SE_UART_MANUAL_RFR, k == 3 ? ((1u << 31) | 1u) : 0u);   /* 0 = automatic RFR; last try forced ready */
++		wr(bt_se, SE_GENI_TX_WATERMARK, 0);
++		wr(bt_se, SE_GENI_RX_WATERMARK, 4);
++		wr(bt_se, SE_GENI_RX_RFR_WATERMARK, 12);
++		wr(bt_se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++		wr(bt_se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++		wr(bt_se, SE_GENI_S_CMD0, UART_START_READ << 27);
++		char what[48];
++		snprintf(what, sizeof(what), "try%u %u/x%u", k, baud, over);
++		printf("SWEET BT: %s rcg %d div %u status %#x ios %#x\n", what, rr, div, rd(bt_se, SE_GENI_STATUS), rd(bt_se, SE_GENI_IOS));
++		(void)bt_rx(what, 300);
++		static const uint8_t ver[] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };         /* QCA EDL_PATCH_VER_REQ */
++		bt_tx(ver, sizeof(ver));
++		unsigned g = bt_rx(what, 1200);
++		static const uint8_t rst[] = { 0x01, 0x03, 0x0c, 0x00 };               /* HCI_Reset */
++		bt_tx(rst, sizeof(rst));
++		g += bt_rx(what, 1200);
++		if (g) {
++			printf("SWEET BT: *** controller answered at %s ***\n", what);
++			break;
++		}
++	}
 +	printf("SWEET BT: done, s_status %#x geni %#x ios %#x\n", rd(bt_se, SE_GENI_S_IRQ_STATUS), rd(bt_se, SE_GENI_STATUS),
 +	    rd(bt_se, SE_GENI_IOS));
 +out:
