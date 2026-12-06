@@ -145,10 +145,10 @@ index 7fd9be1..f61e54a 100644
  #if CONFIG_MACF
 diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
 new file mode 100755
-index 0000000..7d96484
+index 0000000..a2f9671
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,299 @@
 +/*
 + * volcano: WCN6750 Bluetooth HCI over HS-UART (QUP1 SE4 @0x890000, polled FIFO).
 + * Step 1 (sweetbt=1): pins 48..51 -> qup1_se4 (func 1), SE clock (GCC 0x1e3c8 RCG, vote 0x52010 bit 8),
@@ -170,6 +170,9 @@ index 0000000..7d96484
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +
 +void sweet_bt_init(void);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void IOSleep(unsigned int milliseconds);
++extern kern_return_t thread_terminate(thread_t thread);
 +
 +#define BT_SE_PA        0x00890000u
 +#define BT_GCC_PA       0x00100000u
